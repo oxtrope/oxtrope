@@ -1,0 +1,73 @@
+{
+  "format": 1,
+  "target": "aarch64-apple-darwin",
+  "angle": {
+    "repository": "https://chromium.googlesource.com/angle/angle",
+    "revision": "c3e419e66849ab258b11196511c393b49c3514d8",
+    "pin": "the ANGLE of Chrome Headless Shell 157.0.8080.0 (Remotion 4.0.535)"
+  },
+  "depot_tools": {
+    "repository": "https://chromium.googlesource.com/chromium/tools/depot_tools.git",
+    "commit": "4f03b64de807e57fa0c1168cb3e272237bc21511"
+  },
+  "patches": [
+    {
+      "file": "patches/0001-metal-srgb-subimage-as-is.patch",
+      "sha256": "c5f7f321fb8d05af48f683f30dc831a5442905eb330ede1cd4d1ba333fc71a46",
+      "task": "texSubImage into an sRGB level stores the bytes as given, in one copy"
+    }
+  ],
+  "working_path": "~/.cache/bareframe-angle",
+  "xcode": {
+    "version": "27.3",
+    "build": "27C47",
+    "sdk_version": "27.3",
+    "sdk_build": "26C57"
+  },
+  "deps": {
+    "deps_sha256": "3defb4aae8f1159d1172dafca5260c39703e6b7597e6eef3a6af0c3b2f3f5ee5",
+    "revinfo_sha256": "603fc1c65ff6c7e90efe599960f4ad07b2ac1c15af32aac8bf92f4bbfde90be0",
+    "depot_tools": "e1705face979e29370ff393177db19397782f568",
+    "clang": "llvmorg-24-init-7747-g62397f8b-53",
+    "gn": "2579 (dc685a2b72b2)",
+    "ninja": "1.12.1"
+  },
+  "gn_args": [
+    "target_os = \"mac\"",
+    "target_cpu = \"arm64\"",
+    "mac_deployment_target = \"14.0\"",
+    "is_debug = false",
+    "is_component_build = false",
+    "angle_enable_metal = true",
+    "angle_enable_gl = false",
+    "angle_enable_vulkan = false",
+    "angle_enable_null = false",
+    "angle_enable_d3d11 = false",
+    "angle_enable_wgpu = false",
+    "angle_enable_swiftshader = false",
+    "angle_build_tests = false",
+    "symbol_level = 0",
+    "use_siso = false"
+  ],
+  "env": {
+    "ZERO_AR_DATE": "1"
+  },
+  "out_dir": "angle/out/bareframe-mac",
+  "artifacts": {
+    "libEGL.dylib": {
+      "sha256": "0f615c8b9da02213c90410b1d0e89aa5f5b715db1b478e5e825cb847141c899b",
+      "sha256_unsigned": "251cef20443dafd210f37508408d9181764daf2b5f19f4eb844f29e2ad571691",
+      "exports_sha256": "aad9c3c5c51daf524e4315257f059e375aeb2d4f5f6f3adf94340143769495e0",
+      "exports": 115,
+      "bytes": 121264
+    },
+    "libGLESv2.dylib": {
+      "sha256": "3fa626db5105383aeca8539c12ed206befd370208e00bdeba189d5a1d563b9bc",
+      "sha256_unsigned": "0e40c1e1b261a70e17bdeaea72b376e9597d183047dd508cc7cba85f5bffc5a2",
+      "exports_sha256": "7c2fd644b82c4c7ab834c6123c580cdaa6dda6f739cdea1903819e189385fd35",
+      "exports": 1769,
+      "bytes": 6048128
+    }
+  },
+  "notices_sha256": "394aa29e425ab6ac1432891fde8e15e885a64ac779b56c02d98065afc29375b9"
+}

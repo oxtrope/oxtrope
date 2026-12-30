@@ -1,0 +1,5 @@
+{
+  "repository": "https://github.com/KhronosGroup/WebGL.git",
+  "commit": "39443210f7f81db4773eb104facadfb85d05dfa4",
+  "paths": ["sdk/tests/", "specs/latest/", "extensions/", "LICENSE.txt"]
+}

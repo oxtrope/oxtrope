@@ -1,0 +1,71 @@
+{
+  "name": "@oxtrope/runtime",
+  "version": "0.1.25",
+  "description": "A part of Oxtrope, the engine for Node: install @oxtrope/react",
+  "license": "SEE LICENSE IN LICENSE",
+  "homepage": "https://oxtrope.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/oxtrope/oxtrope.git",
+    "directory": "packages/runtime"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "exports": {
+    ".": {
+      "oxtrope-source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./driver": {
+      "oxtrope-source": "./src/node/driver.ts",
+      "types": "./dist/node/driver.d.ts",
+      "default": "./dist/node/driver.js"
+    },
+    "./frontend": {
+      "oxtrope-source": "./src/node/frontend.ts",
+      "types": "./dist/node/frontend.d.ts",
+      "default": "./dist/node/frontend.js"
+    }
+  },
+  "files": [
+    "dist",
+    "!dist/.tsbuildinfo",
+    "native/index.js",
+    "native/index.d.ts",
+    "COMPANY-LICENSE.md"
+  ],
+  "engines": {
+    "node": ">=26 <27"
+  },
+  "napi": {
+    "binaryName": "oxtrope",
+    "targets": [
+      "aarch64-apple-darwin"
+    ]
+  },
+  "scripts": {
+    "build:native": "node scripts/build-native.mjs && node scripts/fetch-skia-canvas.mjs",
+    "build": "npm run build:native && tsc -b"
+  },
+  "peerDependencies": {
+    "three": "~0.186.1"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^3.12.0",
+    "@types/three": "0.186.0",
+    "three": "0.186.1"
+  },
+  "dependencies": {
+    "@oxtrope/2d": "0.1.25",
+    "oxc-parser": "0.162.0",
+    "oxc-resolver": "11.25.0",
+    "oxc-transform": "0.162.0",
+    "skia-canvas": "4.0.2"
+  },
+  "optionalDependencies": {
+    "@oxtrope/runtime-darwin-arm64": "0.1.25"
+  }
+}

@@ -1,0 +1,41 @@
+Oxtrope patch to ANGLE c3e419e66849ab258b11196511c393b49c3514d8.
+
+Metal: texSubImage* into an sRGB level, given in the level's own format and type, takes the bytes as they are.
+
+TextureMtl::setSubImage describes the source by GetInternalFormatInfo(format, type), which for GL_RGBA /
+GL_UNSIGNED_BYTE is RGBA8 even when the level is SRGB8_ALPHA8. Its angle::Format (R8G8B8A8_UNORM) then differs from
+the texture's (R8G8B8A8_UNORM_SRGB), so mtl::Format::needConversion is true and the upload takes the conversion path:
+ - from client memory, a CPU copy row by row, each row uploaded on its own (about 7x the time of an RGBA8 upload,
+   18 against 2.6 ms at 2048x2048 on an M4);
+ - from a PIXEL_UNPACK_BUFFER, a draw into the sRGB texture that encodes the bytes linear-to-sRGB again, so the stored
+   bytes are not the source's (GLES 3.0 §3.8.3 stores them as given; the encoding applies on sampling).
+   The same for SRGB8 from an unpack buffer.
+setImageImpl already describes such a source by the level's own format (texImage2D is fast and stores the bytes).
+The patch makes setSubImage do the same for uncompressed sRGB levels: the bytes stored are the source's, as a
+texImage2D or the RGBA8/RGB8 twin stores them. SRGB8 (RGB on an RGBA Metal format) still converts: from client memory
+by the same load function as before, from an unpack buffer by the draw for an R8G8B8_UNORM_SRGB source, which now
+stores every byte value as given (the test covers all 256 in each channel).
+Tests: packages/runtime/test/webgl-srgb-uploads.test.ts in Oxtrope's repository.
+
+diff --git a/src/libANGLE/renderer/metal/TextureMtl.mm b/src/libANGLE/renderer/metal/TextureMtl.mm
+index ab28138..5060117 100644
+--- a/src/libANGLE/renderer/metal/TextureMtl.mm
++++ b/src/libANGLE/renderer/metal/TextureMtl.mm
+@@ -1476,6 +1476,17 @@ uint32_t height(GLuint glLevel) const
+ {
+     const gl::InternalFormat &formatInfo = gl::GetInternalFormatInfo(format, type);
+ 
++    // BareFrame: the bytes of an sRGB level given in its own format and type are its bytes as they are (GLES 3.0
++    // §3.8.3), as setImageImpl takes them: describe them by the level's format, so the upload is one copy instead of a
++    // row-by-row conversion on the CPU (client memory) or a draw that encodes them again (unpack buffer).
++    const gl::InternalFormat &levelFormat = *mState.getImageDesc(index).format.info;
++    if (levelFormat.colorEncoding == GL_SRGB && !levelFormat.compressed &&
++        levelFormat.format == format && levelFormat.type == type)
++    {
++        return setSubImageImpl(context, index, area, levelFormat, type, unpack, unpackBuffer,
++                               pixels);
++    }
++
+     return setSubImageImpl(context, index, area, formatInfo, type, unpack, unpackBuffer, pixels);
+ }
+ 

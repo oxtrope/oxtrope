@@ -1,0 +1,249 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -56,6 +56,7 @@
+ 
+ extern crate alloc;
+ 
++use alloc::rc::Rc;
+ use alloc::vec::Vec;
+ use core::fmt;
+ 
+@@ -158,26 +159,14 @@
+ 
+ /// A position in text.
+ ///
+-/// Position indicates a row/line and a column in the original text. Starting from 1:1.
++/// Oxtrope patch: the byte in the original text. Its row and column took a walk from the start of
++/// the text for every declaration, whose value ends at an "error".
+ #[derive(Clone, Copy, PartialEq, Debug)]
+-#[allow(missing_docs)]
+-pub struct TextPos {
+-    pub row: u32,
+-    pub col: u32,
+-}
++pub struct TextPos(pub usize);
+ 
+-impl TextPos {
+-    /// Constructs a new `TextPos`.
+-    ///
+-    /// Should not be invoked manually, but rather via `Stream::gen_text_pos`.
+-    pub fn new(row: u32, col: u32) -> TextPos {
+-        TextPos { row, col }
+-    }
+-}
+-
+ impl fmt::Display for TextPos {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-        write!(f, "{}:{}", self.row, self.col)
++        write!(f, "byte {}", self.0)
+     }
+ }
+ 
+@@ -195,8 +184,8 @@
+ pub struct Rule<'a> {
+     /// A rule selector.
+     pub selector: Selector<'a>,
+-    /// A rule declarations.
+-    pub declarations: Vec<Declaration<'a>>,
++    /// A rule declarations. Oxtrope patch: shared by the rules of a list of selectors.
++    pub declarations: Rc<[Declaration<'a>]>,
+ }
+ 
+ /// A style sheet.
+@@ -229,6 +218,24 @@
+ 
+     /// Parses a style sheet from a text to the current style sheet.
+     pub fn parse_more(&mut self, text: &'a str) {
++        self.parse_all([text]);
++    }
++
++    /// Oxtrope patch: parses several texts to the current style sheet, sorting its rules once.
++    pub fn parse_all(&mut self, texts: impl IntoIterator<Item = &'a str>) {
++        for text in texts {
++            self.parse_rules(text);
++        }
++
++        // Remove empty rules.
++        self.rules.retain(|rule| !rule.declarations.is_empty());
++
++        // Sort the rules by specificity.
++        self.rules
++            .sort_by_cached_key(|rule| rule.selector.specificity());
++    }
++
++    fn parse_rules(&mut self, text: &'a str) {
+         let mut s = Stream::from(text);
+ 
+         if s.skip_spaces_and_comments().is_err() {
+@@ -246,13 +253,6 @@
+         if !s.at_end() {
+             warn!("{} bytes were left.", s.slice_tail().len());
+         }
+-
+-        // Remove empty rules.
+-        self.rules.retain(|rule| !rule.declarations.is_empty());
+-
+-        // Sort the rules by specificity.
+-        self.rules
+-            .sort_by_cached_key(|rule| rule.selector.specificity());
+     }
+ }
+ 
+@@ -260,7 +260,7 @@
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         for (i, rule) in self.rules.iter().enumerate() {
+             write!(f, "{} {{ ", rule.selector)?;
+-            for dec in &rule.declarations {
++            for dec in rule.declarations.iter() {
+                 write!(f, "{}:{}", dec.name, dec.value)?;
+                 if dec.important {
+                     write!(f, " !important")?;
+@@ -310,6 +310,7 @@
+ 
+ fn consume_rule_set<'a>(s: &mut Stream<'a>, rules: &mut Vec<Rule<'a>>) -> Result<(), Error> {
+     let start_rule_idx = rules.len();
++    let none: Rc<[Declaration<'a>]> = Rc::from([]);
+ 
+     while s.curr_byte()? == b',' || start_rule_idx == rules.len() {
+         if s.curr_byte()? == b',' {
+@@ -323,7 +324,7 @@
+         if let Some(selector) = selector {
+             rules.push(Rule {
+                 selector,
+-                declarations: Vec::new(),
++                declarations: none.clone(),
+             });
+         }
+ 
+@@ -339,7 +340,7 @@
+ 
+     s.try_consume_byte(b'{');
+ 
+-    let declarations = consume_declarations(s)?;
++    let declarations: Rc<[_]> = consume_declarations(s)?.into();
+     for rule in rules.iter_mut().skip(start_rule_idx) {
+         rule.declarations = declarations.clone();
+     }
+--- a/src/selector.rs
++++ b/src/selector.rs
+@@ -171,45 +171,41 @@
+         self.matches_impl(self.components.len() - 1, element)
+     }
+ 
+-    fn matches_impl<E: Element>(&self, idx: usize, element: &E) -> bool {
+-        let component = &self.components[idx];
++    // Oxtrope patch: a loop for the combinators with one candidate, so that only ancestors, whose
++    // number the caller bounds, take stack: a chain of siblings was as deep as it is long.
++    fn matches_impl<E: Element>(&self, mut idx: usize, element: &E) -> bool {
++        let mut candidate: Option<E> = None;
++        loop {
++            let element = candidate.as_ref().unwrap_or(element);
++            let component = &self.components[idx];
+ 
+-        if !match_selector(&component.selector, element) {
+-            return false;
+-        }
++            if !match_selector(&component.selector, element) {
++                return false;
++            }
+ 
+-        match component.combinator {
+-            Combinator::Descendant => {
+-                let mut parent = element.parent_element();
+-                while let Some(e) = parent {
+-                    if self.matches_impl(idx - 1, &e) {
+-                        return true;
+-                    }
++            let next = match component.combinator {
++                Combinator::Descendant => {
++                    let mut parent = element.parent_element();
++                    while let Some(e) = parent {
++                        if self.matches_impl(idx - 1, &e) {
++                            return true;
++                        }
+ 
+-                    parent = e.parent_element();
+-                }
+-
+-                false
+-            }
+-            Combinator::Child => {
+-                if let Some(parent) = element.parent_element() {
+-                    if self.matches_impl(idx - 1, &parent) {
+-                        return true;
++                        parent = e.parent_element();
+                     }
+-                }
+ 
+-                false
+-            }
+-            Combinator::AdjacentSibling => {
+-                if let Some(prev) = element.prev_sibling_element() {
+-                    if self.matches_impl(idx - 1, &prev) {
+-                        return true;
+-                    }
++                    return false;
+                 }
++                Combinator::Child => element.parent_element(),
++                Combinator::AdjacentSibling => element.prev_sibling_element(),
++                Combinator::None => return true,
++            };
+ 
+-                false
+-            }
+-            Combinator::None => true,
++            let Some(next) = next else {
++                return false;
++            };
++            candidate = Some(next);
++            idx -= 1;
+         }
+     }
+ }
+--- a/src/stream.rs
++++ b/src/stream.rs
+@@ -277,41 +277,12 @@
+         Ok(())
+     }
+ 
+-    #[inline(never)]
++    /// Oxtrope patch: see [`TextPos`].
+     pub fn gen_text_pos(&self) -> TextPos {
+-        let row = Self::calc_curr_row(self.text, self.pos);
+-        let col = Self::calc_curr_col(self.text, self.pos);
+-        TextPos::new(row, col)
++        TextPos(self.pos)
+     }
+ 
+-    #[inline(never)]
+     pub fn gen_text_pos_from(&self, pos: usize) -> TextPos {
+-        let mut s = *self;
+-        s.pos = core::cmp::min(pos, self.text.len());
+-        s.gen_text_pos()
+-    }
+-
+-    fn calc_curr_row(text: &str, end: usize) -> u32 {
+-        let mut row = 1;
+-        for c in &text.as_bytes()[..end] {
+-            if *c == b'\n' {
+-                row += 1;
+-            }
+-        }
+-
+-        row
+-    }
+-
+-    fn calc_curr_col(text: &str, end: usize) -> u32 {
+-        let mut col = 1;
+-        for c in text[..end].chars().rev() {
+-            if c == '\n' {
+-                break;
+-            } else {
+-                col += 1;
+-            }
+-        }
+-
+-        col
++        TextPos(core::cmp::min(pos, self.text.len()))
+     }
+ }

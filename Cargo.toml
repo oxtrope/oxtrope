@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/oxtrope-core",
+    "crates/oxtrope-assets",
+    "crates/oxtrope-engine",
+    "crates/oxtrope-node",
+    "crates/oxtrope-diff",
+    "crates/oxtrope-gpu",
+    "crates/oxtrope-compositor",
+    "crates/oxtrope-encode",
+]
+# Vendored third-party crates (vendor/README.md): path dependencies, not workspace crates.
+exclude = ["vendor"]
+
+[workspace.package]
+version = "0.1.25"
+edition = "2024"
+rust-version = "1.100.1"
+publish = false
+
+[workspace.dependencies]
+oxtrope-core = { path = "crates/oxtrope-core" }
+oxtrope-assets = { path = "crates/oxtrope-assets" }
+oxtrope-compositor = { path = "crates/oxtrope-compositor" }
+oxtrope-engine = { path = "crates/oxtrope-engine" }
+
+# usvg 0.51.0 with Oxtrope's patch (vendor/README.md, vendor/usvg.patch): fractional advances,
+# `trak` at the font size, font fallback per grapheme cluster.
+# resvg 0.51.0 with Oxtrope's patch (vendor/README.md, vendor/resvg.patch): every stroke outlined
+# and filled once, no hairlines.
+[patch.crates-io]
+usvg = { path = "vendor/usvg" }
+resvg = { path = "vendor/resvg" }
+simplecss = { path = "vendor/simplecss" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+# Every Rust log line goes through `oxtrope_core::log`, the one writer; `clippy.toml` refuses
+# `std::io::stderr`/`stdout` outside it (and the diff report).
+print_stdout = "deny"
+print_stderr = "deny"
+
+# Panics unwind so `catch_unwind` can turn them into `Internal`.
+[profile.release]
+panic = "unwind"

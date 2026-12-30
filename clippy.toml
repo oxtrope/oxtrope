@@ -1,0 +1,6 @@
+# One Rust log writer with its level filter, `oxtrope_core::log`: with the `print_stdout`/`print_stderr` lints
+# in Cargo.toml no log line bypasses it.
+disallowed-methods = [
+  { path = "std::io::stderr", reason = "log through oxtrope_core::log" },
+  { path = "std::io::stdout", reason = "log through oxtrope_core::log" },
+]

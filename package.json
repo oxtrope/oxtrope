@@ -1,0 +1,35 @@
+{
+  "name": "oxtrope-workspace",
+  "license": "SEE LICENSE IN LICENSE",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/2d",
+    "packages/runtime",
+    "packages/runtime/npm/darwin-arm64",
+    "packages/react",
+    "packages/cli"
+  ],
+  "engines": {
+    "node": ">=26 <27"
+  },
+  "scripts": {
+    "build": "npm run build:native -w @oxtrope/runtime && tsc -b packages/cli packages/react",
+    "lint": "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo clippy -p oxtrope-node --features test-panic --locked -- -D warnings && cargo deny check && tsc --noEmit -p packages/2d && tsc --noEmit -p packages/runtime && tsc --noEmit -p packages/runtime/tsconfig.core.json && tsc --noEmit -p packages/react && tsc --noEmit -p packages/cli && tsc --noEmit -p . && tsc --noEmit -p packages/runtime/test/scenes/loader && tsc --noEmit -p packages/runtime/test/scenes/driver && tsc --noEmit -p packages/runtime/test/scenes/shims && tsc --noEmit -p packages/runtime/test/scenes/stage && tsc --noEmit -p packages/cli/test/scenes/cli && tsc --noEmit -p packages/cli/test/scenes/still && tsc --noEmit -p packages/cli/test/scenes/render && tsc --noEmit -p packages/cli/test/scenes/heavy2d && tsc --noEmit -p packages/cli/test/scenes/heavy3d && tsc --noEmit -p packages/cli/test/scenes/assets && eslint .",
+    "test": "cargo test --workspace --locked && node --conditions=oxtrope-source --test \"packages/*/test/**/*.test.ts\" \"scripts/**/*.test.ts\"",
+    "test:timed": "OXTROPE_TIMED=1 node --conditions=oxtrope-source --test --test-concurrency=1 --test-name-pattern=\"^timed: \" \"packages/*/test/**/*.test.ts\" \"scripts/**/*.test.ts\"",
+    "goldens": "npm run build && node packages/cli/test/goldens.ts",
+    "docs": "node scripts/docs/docs.mjs out/docs",
+    "api-report": "node scripts/docs/api-report.mjs",
+    "release": "node scripts/release/release.mjs"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^26.6.11",
+    "eslint": "^10.16.0",
+    "typedoc": "0.28.20",
+    "typedoc-plugin-markdown": "4.14.2",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.75.0"
+  }
+}

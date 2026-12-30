@@ -1,0 +1,10 @@
+{
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#engine": {
+      "oxtrope": "./engine/oxtrope.ts",
+      "default": "./engine/default.ts"
+    }
+  }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "oxtrope-diff"
+description = "Oxtrope image comparison: SSIM, PSNR, P99, the shift-tolerant Δ and its largest cluster; the oxtrope-diff binary"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# The CLI runs `oxtrope-diff` as a process, without the addon.
+[[bin]]
+name = "oxtrope-diff"
+path = "src/main.rs"
+
+[dependencies]
+oxtrope-core.workspace = true
+zune-core = "0.5.4"
+zune-png = "0.5.2"
+
+[lints]
+workspace = true

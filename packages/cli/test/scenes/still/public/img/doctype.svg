@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<!-- Oxtrope's own test image: a DTD (no entities) and an asset:// <image> of the halves. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32">
+  <image href="asset://img/halves.svg" width="64" height="32"/>
+</svg>

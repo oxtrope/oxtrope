@@ -1,0 +1,49 @@
+[package]
+name = "oxtrope-engine"
+description = "Oxtrope orchestration core: platform selection and pipeline threads"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# `oxtrope replay` runs it as a process, without the addon.
+[[bin]]
+name = "oxtrope-replay"
+path = "src/bin/oxtrope-replay.rs"
+
+[dependencies]
+oxtrope-assets.workspace = true
+oxtrope-compositor.workspace = true
+oxtrope-core.workspace = true
+oxtrope-encode = { path = "../oxtrope-encode" }
+oxtrope-gpu = { path = "../oxtrope-gpu" }
+# The channels between the JS/GL, compositor and encode threads.
+crossbeam-channel = "0.5.15"
+rayon = "1.12.0"
+# `--record`: `oxtrope-replay` reads the recorded PNGs back byte for byte.
+png = "0.18.1"
+# `--dump-layers` and `--record`: the frame's packet.json; `--trace`: the Chrome trace.
+# `float_roundtrip`: a recorded f64 reads back bit for bit; without it the parser is off by 1 ULP
+# on about one value in five.
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+# `--record`: the SHA-256 of each clip and font file a recording names.
+sha2 = "0.11.3"
+signal-hook = "0.4.6"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = { version = "0.3.1", default-features = false, features = ["std"] }
+libc = "0.2.191"
+mach2 = "0.8.1"
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSProcessInfo", "NSString", "NSURL"] }
+# `OXTROPE_METAL_CAPTURE`: `MTLCaptureManager`.
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLCaptureManager", "MTLDevice"] }
+
+[dev-dependencies]
+# The VideoToolbox sink's fault probes in `pipeline::tests`.
+oxtrope-encode = { path = "../oxtrope-encode", features = ["test-probes"] }
+# The clip decoder's fault probes in `pipeline::tests`.
+oxtrope-compositor = { workspace = true, features = ["test-probes"] }
+
+[lints]
+workspace = true

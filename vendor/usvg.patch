@@ -1,0 +1,3800 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -57,6 +57,7 @@
+     "skrifa",
+     "unicode-bidi",
+     "unicode-script",
++    "unicode-segmentation",
+     "unicode-vo",
+     "writer",
+ ]
+@@ -148,6 +149,10 @@
+ 
+ [dependencies.unicode-script]
+ version = "0.5"
++optional = true
++
++[dependencies.unicode-segmentation]
++version = "1.14"
+ optional = true
+ 
+ [dependencies.unicode-vo]
+--- a/src/parser/converter.rs
++++ b/src/parser/converter.rs
+@@ -50,6 +50,7 @@
+     // used for ID generation
+     linear_gradient_index: usize,
+     radial_gradient_index: usize,
++    conic_gradient_index: usize,
+     pattern_index: usize,
+     clip_path_index: usize,
+     text_path_index: usize,
+@@ -72,6 +73,7 @@
+             svg_doc,
+             linear_gradient_index: 0,
+             radial_gradient_index: 0,
++            conic_gradient_index: 0,
+             pattern_index: 0,
+             clip_path_index: 0,
+             text_path_index: 0,
+@@ -102,6 +104,16 @@
+         }
+     }
+ 
++    pub(crate) fn gen_conic_gradient_id(&mut self) -> NonEmptyString {
++        loop {
++            self.conic_gradient_index += 1;
++            let new_id = format!("conicGradient{}", self.conic_gradient_index);
++            if self.svg_doc.element_by_id(&new_id).is_none() {
++                return NonEmptyString::new(new_id).unwrap();
++            }
++        }
++    }
++
+     pub(crate) fn gen_pattern_id(&mut self) -> NonEmptyString {
+         loop {
+             self.pattern_index += 1;
+@@ -306,9 +318,11 @@
+ 
+     let mut tree = Tree {
+         size,
++        drawn: svg_doc.drawn,
+         root: Group::empty(),
+         linear_gradients: Vec::new(),
+         radial_gradients: Vec::new(),
++        conic_gradients: Vec::new(),
+         patterns: Vec::new(),
+         clip_paths: Vec::new(),
+         masks: Vec::new(),
+--- a/src/parser/filter.rs
++++ b/src/parser/filter.rs
+@@ -409,6 +409,12 @@
+         SvgBlendMode::Saturation => BlendMode::Saturation,
+         SvgBlendMode::Color => BlendMode::Color,
+         SvgBlendMode::Luminosity => BlendMode::Luminosity,
++        // Oxtrope: the private modes are read only from `mix-blend-mode` in a COLR document.
++        SvgBlendMode::SourceAtop
++        | SvgBlendMode::DestinationOver
++        | SvgBlendMode::DestinationOut
++        | SvgBlendMode::Xor
++        | SvgBlendMode::Destination => BlendMode::Normal,
+     };
+     let input1 = resolve_input(fe, AId::In, results);
+     let input2 = resolve_input(fe, AId::In2, results);
+--- a/src/parser/mod.rs
++++ b/src/parser/mod.rs
+@@ -21,6 +21,7 @@
+ #[cfg(feature = "text")]
+ pub(crate) use converter::Cache;
+ pub use image::{ImageHrefDataResolverFn, ImageHrefResolver, ImageHrefStringResolverFn};
++pub use svgtree::limits::Drawn;
+ pub use options::{DEFAULT_MAX_DEPTH, Options, Resolvers};
+ #[cfg(feature = "writer")]
+ pub(crate) use svgtree::{AId, EId};
+@@ -47,6 +48,9 @@
+     /// Also occurs if width, height and viewBox are not set.
+     InvalidSize,
+ 
++    /// Oxtrope: the document takes more to draw than a limit allows; the message says which.
++    LimitReached(String),
++
+     /// Failed to parse an SVG data.
+     ParsingFailed(roxmltree::Error),
+ }
+@@ -72,6 +76,9 @@
+             Error::ElementsLimitReached => {
+                 write!(f, "the maximum number of SVG elements has been reached")
+             }
++            Error::LimitReached(ref why) => {
++                write!(f, "{}", why)
++            }
+             Error::InvalidSize => {
+                 write!(f, "SVG has an invalid size")
+             }
+@@ -156,17 +163,11 @@
+ 
+     /// Parses `Tree` from an SVG string.
+     pub fn from_str(text: &str, opt: &Options, resolvers: &Resolvers) -> Result<Self, Error> {
+-        let xml_opt = roxmltree::ParsingOptions {
+-            allow_dtd: true,
+-            ..Default::default()
+-        };
+-
+         // The XML document is no longer needed once `svgtree` is built, so drop it
+         // before the conversion to lower the peak memory usage.
+         let doc = {
+-            let xml = roxmltree::Document::parse_with_options(text, xml_opt)
+-                .map_err(Error::ParsingFailed)?;
+-            svgtree::Document::parse_tree(&xml, opt.style_sheet.as_deref(), opt.max_depth)?
++            let xml = parse_xml(text, true)?;
++            svgtree::Document::parse_tree(&xml, opt.style_sheet.as_deref(), opt.max_depth, &opt.images, opt.max_steps)?
+         };
+ 
+         self::converter::convert_doc(&doc, opt, resolvers)
+@@ -178,9 +179,67 @@
+         opt: &Options,
+         resolvers: &Resolvers,
+     ) -> Result<Self, Error> {
+-        let doc = svgtree::Document::parse_tree(doc, opt.style_sheet.as_deref(), opt.max_depth)?;
++        let doc = svgtree::Document::parse_tree(doc, opt.style_sheet.as_deref(), opt.max_depth, &opt.images, opt.max_steps)?;
+         self::converter::convert_doc(&doc, opt, resolvers)
+     }
++}
++
++/// Oxtrope: the most attributes of one element: `roxmltree` compares each with all before it, 7 s for
++/// 60,000. Editors write some 30 (the root and the page settings of Inkscape).
++const MAX_ATTRIBUTES: usize = 1000;
++
++/// Oxtrope: the most namespace prefixes of a document: `roxmltree` copies all that are in scope to each
++/// element that declares one, 2 GB for 10,000 and a file of 1 MB. Editors write some 15.
++const MAX_PREFIXES: usize = 256;
++
++/// Oxtrope: parses the XML of a document. Every document is read here, so its tags are looked at
++/// before `roxmltree` keeps them.
++pub fn parse_xml(text: &str, allow_dtd: bool) -> Result<roxmltree::Document<'_>, Error> {
++    check_tags(text)?;
++    let opts = roxmltree::ParsingOptions {
++        allow_dtd,
++        ..Default::default()
++    };
++    roxmltree::Document::parse_with_options(text, opts).map_err(Error::ParsingFailed)
++}
++
++/// Oxtrope: refuses a document over [`MAX_ATTRIBUTES`] or [`MAX_PREFIXES`]. A value cannot hold a `<`, so
++/// each one that no `!` or `?` follows is looked at as the start of a tag, also in a comment or a DTD,
++/// where it is none; prefixes count wherever `xmlns:` stands. What is not well-formed is for the parser,
++/// which stops there.
++fn check_tags(text: &str) -> Result<(), Error> {
++    let mut prefixes = std::collections::HashSet::new();
++    for (at, declares) in text.match_indices("xmlns:") {
++        let ends = |c: char| matches!(c, '=' | ':') || c.is_ascii_whitespace();
++        prefixes.extend(text[at + declares.len()..].split(ends).next());
++        if prefixes.len() > MAX_PREFIXES {
++            return Err(Error::LimitReached(format!(
++                "it declares more than {MAX_PREFIXES} namespace prefixes, the limit"
++            )));
++        }
++    }
++    // An attribute takes at least 4 bytes: a name, `=` and a quoted value.
++    let long = |tag: &&str| tag.len() > 4 * MAX_ATTRIBUTES && !tag.starts_with(['!', '?']);
++    for mut tag in text.split('<').filter(long) {
++        let mut attributes = 0;
++        while let Some((name, value)) = tag.split_once('=')
++            && !name.contains('>')
++        {
++            attributes += 1;
++            if attributes > MAX_ATTRIBUTES {
++                return Err(Error::LimitReached(format!(
++                    "one of its elements has more than {MAX_ATTRIBUTES} attributes, the limit"
++                )));
++            }
++            let value = value.trim_ascii_start();
++            let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''));
++            let Some(end) = quote.and_then(|quote| value[1..].find(quote)) else {
++                break;
++            };
++            tag = &value[end + 2..];
++        }
++    }
++    Ok(())
+ }
+ 
+ /// Decompresses an SVGZ file.
+--- a/src/parser/options.rs
++++ b/src/parser/options.rs
+@@ -101,6 +101,14 @@
+     /// The maximum nesting allowed while parsing. If this limit is exceeded,
+     /// the parser will return an error.
+     pub max_depth: u32,
++
++    /// Oxtrope: what the SVG images draw ([`Tree::drawn`](crate::Tree::drawn)), by the `href` that
++    /// [`ImageHrefResolver::resolve_string`] resolves to them: it counts towards the limits.
++    pub images: std::collections::HashMap<String, crate::Drawn>,
++
++    /// Oxtrope: the most steps of matching CSS rules with elements, of looking up the text of a
++    /// `tref` and of resolving `inherit`; more is an error.
++    pub max_steps: u64,
+ }
+ 
+ impl Default for Options {
+@@ -118,6 +126,8 @@
+             default_size: Size::from_wh(100.0, 100.0).unwrap(),
+             style_sheet: None,
+             max_depth: DEFAULT_MAX_DEPTH,
++            images: Default::default(),
++            max_steps: super::svgtree::limits::MAX_STEPS,
+         }
+     }
+ }
+--- a/src/parser/paint_server.rs
++++ b/src/parser/paint_server.rs
+@@ -30,6 +30,7 @@
+     let paint = match node.tag_name().unwrap() {
+         EId::LinearGradient => convert_linear(node, state),
+         EId::RadialGradient => convert_radial(node, state),
++        EId::ConicGradient => convert_conic(node, state),
+         EId::Pattern => convert_pattern(node, state, cache),
+         _ => unreachable!(),
+     };
+@@ -149,7 +150,61 @@
+     ))))
+ }
+ 
++/// Oxtrope: a `conicGradient` ([`ConicGradient`]).
+ #[inline(never)]
++fn convert_conic(node: SvgNode, state: &converter::State) -> Option<ServerOrColor> {
++    let id = NonEmptyString::new(node.element_id().to_string())?;
++
++    // Its own stops only: the backend writes them on it (no `href`).
++    let stops = convert_stops(node);
++    if stops.len() < 2 {
++        return stops_to_color(&stops);
++    }
++
++    let units = convert_units(node, AId::GradientUnits, Units::ObjectBoundingBox);
++    let transform = resolve_attr::<Transform>(node, AId::GradientTransform)
++        .resolve_transform(AId::GradientTransform, state);
++
++    let gradient = ConicGradient {
++        cx: resolve_number(
++            node,
++            AId::Cx,
++            units,
++            state,
++            Length::new(50.0, Unit::Percent),
++        ),
++        cy: resolve_number(
++            node,
++            AId::Cy,
++            units,
++            state,
++            Length::new(50.0, Unit::Percent),
++        ),
++        start_angle: conic_angle(node, AId::StartAngle, 0.0),
++        end_angle: conic_angle(node, AId::EndAngle, 360.0),
++        base: BaseGradient {
++            id,
++            units,
++            transform,
++            spread_method: convert_spread_method(node),
++            color_interpolation: convert_color_interpolation(node),
++            stops,
++        },
++    };
++
++    Some(ServerOrColor::Server(Paint::ConicGradient(Arc::new(
++        gradient,
++    ))))
++}
++
++/// Oxtrope: a `conicGradient` angle in degrees; `default` when absent or not a finite number.
++fn conic_angle(node: SvgNode, aid: AId, default: f32) -> f32 {
++    node.attribute::<f32>(aid)
++        .filter(|a| a.is_finite())
++        .unwrap_or(default)
++}
++
++#[inline(never)]
+ fn convert_pattern(
+     node: SvgNode,
+     state: &converter::State,
+@@ -426,6 +481,8 @@
+     match node.tag_name().unwrap() {
+         EId::LinearGradient => resolve_lg_attr::<T>(node, name),
+         EId::RadialGradient => resolve_rg_attr::<T>(node, name),
++        // Oxtrope: the backend writes every attribute of its `conicGradient` on it; no `href` chain.
++        EId::ConicGradient => node,
+         EId::Pattern => resolve_pattern_attr::<T>(node, name),
+         EId::Filter => resolve_filter_attr::<T>(node, name),
+         _ => node,
+@@ -895,6 +952,23 @@
+                 },
+             }));
+         }
++        Paint::ConicGradient(cg) => {
++            let transform = cg.transform.post_concat(rev_transform);
++            *paint = Paint::ConicGradient(Arc::new(ConicGradient {
++                cx: cg.cx,
++                cy: cg.cy,
++                start_angle: cg.start_angle,
++                end_angle: cg.end_angle,
++                base: BaseGradient {
++                    id: cache.gen_conic_gradient_id(),
++                    units: cg.units,
++                    transform,
++                    spread_method: cg.spread_method,
++                    color_interpolation: cg.color_interpolation,
++                    stops: cg.stops.clone(),
++                },
++            }));
++        }
+         Paint::Pattern(pat) => {
+             let transform = pat.transform.post_concat(rev_transform);
+             *paint = Paint::Pattern(Arc::new(Pattern {
+@@ -1029,6 +1103,28 @@
+                     });
+                 }
+             }
++            Paint::ConicGradient(cg) => {
++                let transform = cg.transform.post_concat(Transform::from_bbox(bbox));
++                if let Some(cg) = Arc::get_mut(cg) {
++                    cg.base.transform = transform;
++                    cg.base.units = Units::UserSpaceOnUse;
++                } else {
++                    *cg = Arc::new(ConicGradient {
++                        cx: cg.cx,
++                        cy: cg.cy,
++                        start_angle: cg.start_angle,
++                        end_angle: cg.end_angle,
++                        base: BaseGradient {
++                            id: cache.gen_conic_gradient_id(),
++                            units: Units::UserSpaceOnUse,
++                            transform,
++                            spread_method: cg.spread_method,
++                            color_interpolation: cg.color_interpolation,
++                            stops: cg.stops.clone(),
++                        },
++                    });
++                }
++            }
+             Paint::Pattern(patt) => {
+                 let rect = if patt.units == Units::ObjectBoundingBox {
+                     patt.rect.bbox_transform(bbox)
+@@ -1102,6 +1198,7 @@
+             Self::Color(_) => Units::UserSpaceOnUse,
+             Self::LinearGradient(lg) => lg.units,
+             Self::RadialGradient(rg) => rg.units,
++            Self::ConicGradient(cg) => cg.units,
+             Self::Pattern(patt) => patt.units,
+         }
+     }
+--- a/src/parser/svgtree/limits.rs
++++ b/src/parser/svgtree/limits.rs
+@@ -0,0 +1,765 @@
++// Oxtrope: this file is not part of upstream.
++
++//! What a document draws once every reference is followed, worked out before anything is converted.
++//!
++//! The parser bounds the elements a document has, but the conversion and the renderer follow
++//! `url(#…)` references (clip paths, masks, markers, patterns, filters) and images again for every
++//! element that uses them: forty masks that each use the one before twice are a small document that
++//! draws 2^40 elements, and a chain of a hundred thousand is as deep as it is long. Here each
++//! referenced element is measured once, so the work is linear in the parsed document.
++
++use std::cell::Cell;
++use std::collections::HashMap;
++use std::rc::Rc;
++
++use super::{AId, DECORATIONS, Document, EId, NodeId, NodeKind, SvgNode};
++use crate::Error;
++
++/// The most elements a document may draw: the limit of the parser, with references followed.
++const MAX_ELEMENTS: u64 = 1_000_000;
++
++/// The most bytes of attributes and text a document may draw, each as often as it is read. About
++/// 30 ns and 14 bytes of memory a byte (path data, fonts, dashes), so 4 s and 2 GB at the limit;
++/// text costs more and counts as the bytes that cost as much. Drawings of 20,000 elements (a map, a
++/// chart) read 1 to 3 MB, a page of 3000 characters 0.2 MB.
++const MAX_BYTES: u64 = 128 << 20;
++
++/// What an element without attributes counts for.
++const ELEMENT_BYTES: u64 = 16;
++
++/// What a character of a text counts for: about 1 KB (its glyph, cluster and outline) and 2 µs.
++const CHAR_BYTES: u64 = 64;
++
++/// What each part of a text that is laid out apart counts for (the text in one element, and a
++/// character with a position of its own): about 2 KB with its style and path.
++const PART_BYTES: u64 = 128;
++
++/// What a character counts for once more for each part of its line, when their fonts differ: the
++/// line is shaped in every font, 90 bytes and 200 ns a character.
++const SHAPED_BYTES: u64 = 16;
++
++/// The most steps of matching CSS rules with elements, of looking up the text of a `tref` and of
++/// resolving `inherit`: an element or attribute compared, a declaration applied. About 10 ns each, so
++/// 5 s at the limit; the 1400 class rules of a map of 40,000 paths take over 100,000,000.
++pub(crate) const MAX_STEPS: u64 = 500_000_000;
++
++/// An inherited value is read again by each element it reaches, one that is not inherited by each
++/// part of a text inside (`baseline-shift`) or each child. A shorter one than this costs no more
++/// than the element itself.
++const LONG_VALUE: usize = 256;
++
++/// What a document draws, its references followed.
++#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
++pub struct Drawn {
++    /// The elements, each as often as it is drawn.
++    pub elements: u64,
++    /// How deep they nest; a reference is a level.
++    pub depth: u32,
++    /// The bytes of their attributes and text, each as often as it is read.
++    pub bytes: u64,
++}
++
++fn too_many_elements() -> Error {
++    Error::LimitReached(format!(
++        "with its references followed (url(#…), images) it draws more than {MAX_ELEMENTS} elements, the limit"
++    ))
++}
++
++fn too_many_bytes() -> Error {
++    Error::LimitReached(format!(
++        "it draws more than {} MiB of attributes and text, the limit (what is drawn or inherited many times counts each time)",
++        MAX_BYTES >> 20
++    ))
++}
++
++fn too_deep(max: u32) -> Error {
++    Error::LimitReached(format!(
++        "its references (url(#…), images) nest elements more than {max} deep, the limit"
++    ))
++}
++
++/// The work of the parser itself, counted while it runs.
++pub(crate) struct Work {
++    /// The bytes of the values and texts put into the document.
++    pub bytes: u64,
++    /// See [`MAX_STEPS`].
++    pub steps: Steps,
++}
++
++/// Counted through a shared reference, which is all a CSS selector is matched with.
++#[derive(Clone)]
++pub(crate) struct Steps {
++    taken: Rc<Cell<u64>>,
++    max: u64,
++}
++
++impl Steps {
++    pub fn add(&self, steps: usize) {
++        self.taken
++            .set(self.taken.get().saturating_add(steps as u64));
++    }
++
++    pub fn exceeded(&self) -> bool {
++        self.taken.get() > self.max
++    }
++}
++
++impl Work {
++    /// `max_steps`: [`crate::Options::max_steps`].
++    pub fn new(max_steps: u64) -> Self {
++        Self {
++            bytes: 0,
++            steps: Steps {
++                taken: Rc::default(),
++                max: max_steps,
++            },
++        }
++    }
++
++    pub fn exceeded(&self) -> bool {
++        self.bytes > MAX_BYTES || self.steps.exceeded()
++    }
++
++    pub fn check(&self) -> Result<(), Error> {
++        if self.steps.exceeded() {
++            return Err(Error::LimitReached(format!(
++                "matching its CSS rules with its elements and looking up its <tref> references and inherit values takes more than {} steps, the limit",
++                self.steps.max
++            )));
++        }
++        if self.bytes > MAX_BYTES {
++            return Err(too_many_bytes());
++        }
++        Ok(())
++    }
++}
++
++/// The bytes read for each node of a document.
++pub(crate) struct Read(Vec<NodeBytes>);
++
++#[derive(Clone, Copy, Default)]
++struct NodeBytes {
++    /// By the node itself: its own values or text, and the long values it inherits.
++    read: u64,
++    /// The long values that the elements inside it read again.
++    inherited: u64,
++}
++
++impl Read {
++    /// Refuses a document that reads too much before any reference is followed.
++    pub fn new(doc: &Document) -> Result<Self, Error> {
++        let mut nodes: Vec<NodeBytes> = Vec::with_capacity(doc.nodes.len());
++        let mut all = 0u64;
++        // A parent comes before its children.
++        for data in &doc.nodes {
++            let above = data.parent.map_or(0, |p| nodes[p.get_usize()].inherited);
++            let mut own = NodeBytes {
++                read: above,
++                inherited: above,
++            };
++            match &data.kind {
++                NodeKind::Root => {}
++                NodeKind::Text(text) => {
++                    own.read = CHAR_BYTES.saturating_mul(text.chars().count() as u64);
++                }
++                NodeKind::Element { attributes, .. } => {
++                    own.read = own.read.saturating_add(ELEMENT_BYTES);
++                    for attr in &doc.attrs[attributes.to_urange()] {
++                        let len = attr.value.len();
++                        own.read = own.read.saturating_add(len as u64);
++                        // A `text-decoration` is read once (`Document::read_decorations`).
++                        if len > LONG_VALUE
++                            && attr.name.is_presentation()
++                            && attr.name != AId::TextDecoration
++                        {
++                            own.inherited = own.inherited.saturating_add(len as u64);
++                        }
++                    }
++                }
++            }
++            all = all.saturating_add(own.read);
++            nodes.push(own);
++        }
++        if all > MAX_BYTES {
++            return Err(too_many_bytes());
++        }
++        Ok(Self(nodes))
++    }
++
++    fn of(&self, node: SvgNode) -> u64 {
++        self.0[node.id().get_usize()].read
++    }
++
++    /// The long values the content of `node` inherits.
++    fn inherited(&self, node: SvgNode) -> u64 {
++        self.0[node.id().get_usize()].inherited
++    }
++}
++
++/// Measures what `doc` draws; an error when that is over a limit. `images`: what the SVG images
++/// draw, by their `href`.
++pub(crate) fn drawn(
++    doc: &Document,
++    read: &Read,
++    max_depth: u32,
++    images: &HashMap<String, Drawn>,
++) -> Result<Drawn, Error> {
++    let any = |of: fn(EId) -> bool| {
++        doc.links
++            .values()
++            .any(|id| doc.get(*id).tag_name().is_some_and(of))
++    };
++    let mut walk = Walk {
++        read,
++        max_depth,
++        images,
++        paints: any(|tag| tag.is_paint_server()),
++        markers: any(|tag| tag == EId::Marker),
++        known: HashMap::new(),
++    };
++    Ok(walk.element(doc.root_element(), 0, false)?.drawn)
++}
++
++#[derive(Clone, Copy, Default)]
++struct Cost {
++    drawn: Drawn,
++    /// How often it paints with `context-fill` or `context-stroke`: with a paint of whatever
++    /// element uses it.
++    context: u64,
++}
++
++impl Cost {
++    /// The cost seen from one level above.
++    fn below(mut self) -> Self {
++        self.drawn.depth += 1;
++        self
++    }
++
++    /// Adds what is drawn `times` times.
++    fn add(&mut self, other: Cost, times: u64) -> Result<(), Error> {
++        if times == 0 {
++            return Ok(());
++        }
++        let own = &mut self.drawn;
++        let more = |own: u64, other: u64| own.saturating_add(other.saturating_mul(times));
++        own.elements = more(own.elements, other.drawn.elements);
++        own.bytes = more(own.bytes, other.drawn.bytes);
++        own.depth = own.depth.max(other.drawn.depth);
++        self.context = more(self.context, other.context);
++        if own.elements > MAX_ELEMENTS {
++            Err(too_many_elements())
++        } else if own.bytes > MAX_BYTES {
++            Err(too_many_bytes())
++        } else {
++            Ok(())
++        }
++    }
++}
++
++struct Walk<'d> {
++    read: &'d Read,
++    max_depth: u32,
++    images: &'d HashMap<String, Drawn>,
++    /// Whether the document has paint servers, and markers: without, no property is looked up.
++    paints: bool,
++    markers: bool,
++    /// The referenced elements measured so far: the resource, or (`true`) only its content, which
++    /// others may take over by `href`.
++    known: HashMap<(NodeId, bool), Cost>,
++}
++
++/// Every call is a level deeper, so the recursion ends at `max_depth`.
++impl Walk<'_> {
++    /// `node` drawn at `level`; `clip`: in a clip path, where only clip paths are followed.
++    fn element(&mut self, node: SvgNode, level: u32, clip: bool) -> Result<Cost, Error> {
++        if level > self.max_depth {
++            return Err(too_deep(self.max_depth));
++        }
++        let mut cost = Cost {
++            drawn: Drawn {
++                elements: 1,
++                depth: 1,
++                bytes: self.read.of(node),
++            },
++            context: 0,
++        };
++        for child in node.children() {
++            if child.is_text() {
++                cost.drawn.bytes = cost.drawn.bytes.saturating_add(self.read.of(child));
++            }
++        }
++        self.children(node, level, clip, &mut cost)?;
++
++        if let Some(link) = link(node, AId::ClipPath, EId::ClipPath) {
++            let used = self.resource(link, level + 1)?;
++            cost.add(used.below(), 1)?;
++        }
++        if node.tag_name() == Some(EId::Text) {
++            self.text(node, level, clip, &mut cost)?;
++        }
++        if clip {
++            return Ok(cost);
++        }
++        if let Some(link) = link(node, AId::Mask, EId::Mask) {
++            let used = self.resource(link, level + 1)?;
++            cost.add(used.below(), 1)?;
++        }
++        if let Some(value) = node.attribute::<&str>(AId::Filter) {
++            for filter in svgtypes::FilterValueListParser::from(value).flatten() {
++                if let svgtypes::FilterValue::Url(id) = filter {
++                    let link = node.document().element_by_id(id);
++                    if let Some(link) = link.filter(|n| n.tag_name() == Some(EId::Filter)) {
++                        let used = self.resource(link, level + 1)?;
++                        cost.add(used.below(), 1)?;
++                    }
++                }
++            }
++        }
++        match node.tag_name() {
++            Some(EId::Use) if self.paints => {
++                let paint = self.paints(node, level)?;
++                let context = std::mem::take(&mut cost.context);
++                // Converted once, also when nothing takes it.
++                cost.add(paint.below(), context.max(1))?;
++            }
++            Some(EId::Image) => self.image(node, level, &mut cost)?,
++            Some(
++                EId::Rect
++                | EId::Circle
++                | EId::Ellipse
++                | EId::Line
++                | EId::Polyline
++                | EId::Polygon
++                | EId::Path,
++            ) => {
++                let paint = self.paints(node, level)?.below();
++                cost.add(paint, 1)?;
++                if self.markers {
++                    self.markers(node, level, paint, &mut cost)?;
++                }
++            }
++            _ => {}
++        }
++        Ok(cost)
++    }
++
++    /// Adds the children of `parent` that are drawn with it.
++    fn children(
++        &mut self,
++        parent: SvgNode,
++        level: u32,
++        clip: bool,
++        cost: &mut Cost,
++    ) -> Result<(), Error> {
++        for child in parent.children() {
++            let Some(tag) = child.tag_name() else {
++                continue;
++            };
++            // A `use` holds a copy of the `symbol` it draws, whatever its `display`.
++            let symbol = tag == EId::Symbol && parent.tag_name() == Some(EId::Use);
++            let drawn = tag.is_graphic()
++                || matches!(
++                    tag,
++                    EId::G | EId::Switch | EId::Svg | EId::Tspan | EId::TextPath
++                );
++            if symbol || (drawn && child.attribute(AId::Display) != Some("none")) {
++                let drawn = self.element(child, level + 1, clip)?;
++                cost.add(drawn.below(), 1)?;
++            }
++        }
++        Ok(())
++    }
++
++    /// A referenced clip path, mask, marker, paint server or filter.
++    fn resource(&mut self, node: SvgNode, level: u32) -> Result<Cost, Error> {
++        if let Some(cost) = self.known((node.id(), false), level)? {
++            return Ok(cost);
++        }
++        let gradient = node
++            .tag_name()
++            .is_some_and(|t| t.is_paint_server() && t != EId::Pattern);
++        let mut cost = Cost {
++            drawn: Drawn {
++                elements: u64::from(!gradient),
++                depth: 1,
++                bytes: 0,
++            },
++            context: 0,
++        };
++        // Attributes and content come from the elements along `href`.
++        let mut content = None;
++        for (above, link) in (0..).zip(node.href_iter()) {
++            // Something else in the chain ends it.
++            let other = if gradient {
++                !link
++                    .tag_name()
++                    .is_some_and(|t| t.is_paint_server() && t != EId::Pattern)
++            } else {
++                link.tag_name() != node.tag_name()
++            };
++            if other {
++                break;
++            }
++            if level + above > self.max_depth {
++                return Err(too_deep(self.max_depth));
++            }
++            // A gradient is converted once for all that use it.
++            let bytes = if gradient {
++                ELEMENT_BYTES
++            } else {
++                self.read.of(link)
++            };
++            cost.drawn.bytes = cost.drawn.bytes.saturating_add(bytes);
++            cost.drawn.depth = above + 1;
++            if content.is_none() && link.has_children() {
++                content = Some(link);
++            }
++            if !gradient && !matches!(node.tag_name(), Some(EId::Pattern | EId::Filter)) {
++                break;
++            }
++        }
++        if let Some(content) = content {
++            let content = self.content(content, level)?;
++            cost.add(content, 1)?;
++        }
++        for tag in [EId::ClipPath, EId::Mask] {
++            let aid = if tag == EId::Mask {
++                AId::Mask
++            } else {
++                AId::ClipPath
++            };
++            if node.tag_name() == Some(tag) {
++                if let Some(link) = link(node, aid, tag) {
++                    let used = self.resource(link, level + 1)?;
++                    cost.add(used.below(), 1)?;
++                }
++            }
++        }
++        self.known.insert((node.id(), false), cost);
++        Ok(cost)
++    }
++
++    /// The content of a resource at `level`, which counts as its first level.
++    fn content(&mut self, node: SvgNode, level: u32) -> Result<Cost, Error> {
++        if let Some(cost) = self.known((node.id(), true), level)? {
++            return Ok(cost);
++        }
++        let mut cost = Cost {
++            drawn: Drawn {
++                depth: 1,
++                ..Drawn::default()
++            },
++            context: 0,
++        };
++        match node.tag_name() {
++            Some(EId::Filter) => {
++                for child in node.descendants().skip(1).filter(SvgNode::is_element) {
++                    let own = Drawn {
++                        elements: 1,
++                        depth: 0,
++                        bytes: self.read.of(child),
++                    };
++                    cost.add(
++                        Cost {
++                            drawn: own,
++                            context: 0,
++                        },
++                        1,
++                    )?;
++                    if child.tag_name() != Some(EId::FeImage) {
++                        continue;
++                    }
++                    match child.try_attribute::<SvgNode>(AId::Href) {
++                        Some(link) => {
++                            // Nothing else is drawn.
++                            if !link.tag_name().is_some_and(|tag| {
++                                tag.is_graphic() || matches!(tag, EId::G | EId::Switch | EId::Svg)
++                            }) {
++                                continue;
++                            }
++                            let key = (link.id(), false);
++                            let used = match self.known(key, level + 1)? {
++                                Some(cost) => cost,
++                                None => self.element(link, level + 1, false)?,
++                            };
++                            self.known.insert(key, used);
++                            cost.add(used.below(), 1)?;
++                        }
++                        None => self.image(child, level, &mut cost)?,
++                    }
++                }
++            }
++            Some(EId::LinearGradient | EId::RadialGradient | EId::ConicGradient) => {
++                // Its stops are copied for each use.
++                cost.drawn.bytes = node.children().count() as u64;
++            }
++            tag => self.children(node, level, tag == Some(EId::ClipPath), &mut cost)?,
++        }
++        self.known.insert((node.id(), true), cost);
++        Ok(cost)
++    }
++
++    fn known(&self, key: (NodeId, bool), level: u32) -> Result<Option<Cost>, Error> {
++        let known = self.known.get(&key).copied();
++        if level.saturating_add(known.map_or(1, |c| c.drawn.depth)) - 1 > self.max_depth {
++            return Err(too_deep(self.max_depth));
++        }
++        Ok(known)
++    }
++
++    /// The fill and the stroke of a shape, a text or a `use`.
++    fn paints(&mut self, node: SvgNode, level: u32) -> Result<Cost, Error> {
++        let mut cost = Cost::default();
++        if !self.paints {
++            return Ok(cost);
++        }
++        for aid in [AId::Fill, AId::Stroke] {
++            let Some(value) = node.find_attribute::<&str>(aid) else {
++                continue;
++            };
++            match svgtypes::Paint::from_str(value) {
++                Ok(svgtypes::Paint::FuncIRI(id, _)) => {
++                    let link = node.document().element_by_id(id);
++                    let server = |n: &SvgNode| n.tag_name().is_some_and(|t| t.is_paint_server());
++                    if let Some(link) = link.filter(server) {
++                        let used = self.resource(link, level + 1)?;
++                        cost.add(used, 1)?;
++                    }
++                }
++                Ok(svgtypes::Paint::ContextFill | svgtypes::Paint::ContextStroke) => {
++                    cost.context += 1;
++                }
++                _ => {}
++            }
++        }
++        Ok(cost)
++    }
++
++    /// Adds the markers of a shape painted with `paint`, one at every vertex for `marker-mid`.
++    fn markers(
++        &mut self,
++        node: SvgNode,
++        level: u32,
++        paint: Cost,
++        cost: &mut Cost,
++    ) -> Result<(), Error> {
++        for aid in [AId::MarkerStart, AId::MarkerMid, AId::MarkerEnd] {
++            let link = node.find_attribute::<SvgNode>(aid);
++            let Some(link) = link.filter(|n| n.tag_name() == Some(EId::Marker)) else {
++                continue;
++            };
++            let times = if aid == AId::MarkerMid {
++                vertices(node)
++            } else {
++                1
++            };
++            let mut marker = self.resource(link, level + 1)?;
++            let context = std::mem::take(&mut marker.context);
++            cost.add(marker.below(), times)?;
++            cost.add(paint, times.saturating_mul(context))?;
++        }
++        Ok(())
++    }
++
++    /// Adds what laying out `text` and painting its parts takes besides its characters; `clip`: it
++    /// is not painted.
++    fn text(
++        &mut self,
++        text: SvgNode,
++        level: u32,
++        clip: bool,
++        cost: &mut Cost,
++    ) -> Result<(), Error> {
++        let mut line = Line::default();
++        let above = Above {
++            clip,
++            ..Above::default()
++        };
++        self.text_in(text, level, above, &mut line, cost)?;
++        line.end(cost)
++    }
++
++    fn text_in(
++        &mut self,
++        node: SvgNode,
++        level: u32,
++        mut above: Above,
++        line: &mut Line,
++        cost: &mut Cost,
++    ) -> Result<(), Error> {
++        if node.tag_name() == Some(EId::TextPath) {
++            line.end(cost)?;
++            let inline = node.attribute::<&str>(AId::Path).map_or(0, str::len) as u64;
++            let link = node.attribute::<SvgNode>(AId::Href);
++            above.path = inline.saturating_add(link.map_or(0, |link| self.read.of(link)));
++            add_bytes(cost, above.path, 1)?;
++        } else {
++            let list = |aid| {
++                let value = node.attribute::<&str>(aid).unwrap_or("");
++                svgtypes::LengthListParser::from(value).count() as u64
++            };
++            let positions = list(AId::X).max(list(AId::Y));
++            if positions > 0 {
++                line.end(cost)?;
++                above.positions = above.positions.saturating_add(positions);
++            }
++        }
++        above.font |= above.depth > 0 && FONT.iter().any(|aid| node.has_attribute(*aid));
++        for child in node.children() {
++            if child.is_element() {
++                let inner = Above {
++                    depth: above.depth + 1,
++                    ..above
++                };
++                self.text_in(child, level + 1, inner, line, cost)?;
++                continue;
++            }
++            let chars = child.text().chars().count() as u64;
++            if chars == 0 {
++                continue;
++            }
++            line.chars += chars;
++            line.parts += 1;
++            line.fonts |= above.font;
++            // Each character with a position starts a part of its own, which walks the path again.
++            let positioned = above.positions.min(chars);
++            let parts = 1 + positioned;
++            // Baseline shifts are kept for each `tspan` around it, and may need their font sizes.
++            let nesting = u64::from(above.depth) * u64::from(level);
++            let part = PART_BYTES + nesting + self.read.inherited(node);
++            add_bytes(cost, part, parts)?;
++            add_bytes(cost, above.path, positioned)?;
++            add_bytes(cost, above.path, chars / 64)?;
++            if above.clip || !self.paints {
++                continue;
++            }
++            // Drawn as one path, split by the glyphs that have colours of their own.
++            let split = child.text().chars().filter(|c| may_have_colours(*c));
++            let paint = self.paints(node, level)?.below();
++            cost.add(paint, parts.saturating_add(split.count() as u64))?;
++            for line in 0..DECORATIONS.len() {
++                if let Some(from) = node.decorated_by(line) {
++                    let paint = self.paints(from, level)?.below();
++                    cost.add(paint, parts)?;
++                }
++            }
++        }
++        if node.tag_name() == Some(EId::TextPath) {
++            line.end(cost)?;
++        }
++        Ok(())
++    }
++
++    fn image(&mut self, node: SvgNode, level: u32, cost: &mut Cost) -> Result<(), Error> {
++        let href = node.try_attribute::<&str>(AId::Href);
++        let Some(drawn) = href.and_then(|href| self.images.get(href)) else {
++            return Ok(());
++        };
++        if level.saturating_add(drawn.depth) > self.max_depth {
++            return Err(too_deep(self.max_depth));
++        }
++        cost.add(
++            Cost {
++                drawn: *drawn,
++                context: 0,
++            }
++            .below(),
++            1,
++        )
++    }
++}
++
++/// What the elements of a text around one of its parts set for it.
++#[derive(Clone, Copy, Default)]
++struct Above {
++    clip: bool,
++    /// How many `tspan` and `textPath` are around it.
++    depth: u32,
++    /// The characters that have a position (`x`, `y`).
++    positions: u64,
++    /// Whether a `tspan` sets the font.
++    font: bool,
++    /// The bytes of the path it runs along.
++    path: u64,
++}
++
++/// The part of a text up to the next position, which is shaped as one.
++#[derive(Default)]
++struct Line {
++    chars: u64,
++    parts: u64,
++    /// Whether its parts may differ in their font.
++    fonts: bool,
++}
++
++impl Line {
++    fn end(&mut self, cost: &mut Cost) -> Result<(), Error> {
++        let line = std::mem::take(self);
++        if line.fonts {
++            add_bytes(cost, line.chars.saturating_mul(SHAPED_BYTES), line.parts)?;
++        }
++        Ok(())
++    }
++}
++
++/// What the font, the shaping or the baseline of a text depends on.
++const FONT: [AId; 13] = [
++    AId::AlignmentBaseline,
++    AId::BaselineShift,
++    AId::DominantBaseline,
++    AId::FontFamily,
++    AId::FontKerning,
++    AId::FontOpticalSizing,
++    AId::FontSize,
++    AId::FontStretch,
++    AId::FontStyle,
++    AId::FontVariant,
++    AId::FontVariationSettings,
++    AId::FontWeight,
++    AId::Kerning,
++];
++
++fn add_bytes(cost: &mut Cost, bytes: u64, times: u64) -> Result<(), Error> {
++    let drawn = Drawn {
++        bytes,
++        ..Drawn::default()
++    };
++    cost.add(Cost { drawn, context: 0 }, times)
++}
++
++/// Whether a colour font may draw the character in its own colours: the emoji, with the digits and
++/// signs that keycaps are made of, and the symbols around them.
++fn may_have_colours(c: char) -> bool {
++    matches!(
++        c,
++        '#' | '*' | '0'..='9' | '\u{A9}' | '\u{AE}' | '\u{203C}' | '\u{2049}' | '\u{2100}'..='\u{2BFF}' | '\u{3030}' | '\u{303D}'
++            | '\u{3297}' | '\u{3299}' | '\u{1F000}'..='\u{1FFFF}'
++    )
++}
++
++/// The element of `tag` that `aid` refers to; a reference that closes a cycle is none.
++fn link<'a, 'input: 'a>(
++    node: SvgNode<'a, 'input>,
++    aid: AId,
++    tag: EId,
++) -> Option<SvgNode<'a, 'input>> {
++    node.attribute::<SvgNode>(aid)
++        .filter(|link| link.tag_name() == Some(tag))
++}
++
++/// At least as many vertices as the path of a shape has.
++fn vertices(node: SvgNode) -> u64 {
++    let count = match node.tag_name() {
++        Some(EId::Path) => node.attribute::<&str>(AId::D).map_or(0, |d| {
++            svgtypes::SimplifyingPathParser::from(d)
++                .take_while(Result::is_ok)
++                .count()
++        }),
++        Some(EId::Polyline | EId::Polygon) => node
++            .attribute::<&str>(AId::Points)
++            .map_or(0, |points| svgtypes::PointsParser::from(points).count()),
++        // At most the corners and sides of a rounded rectangle.
++        _ => 10,
++    };
++    count as u64
++}
+--- a/src/parser/svgtree/mod.rs
++++ b/src/parser/svgtree/mod.rs
+@@ -5,6 +5,7 @@
+ use std::num::NonZeroU32;
+ use std::str::FromStr;
+ 
++pub(crate) mod limits;
+ #[rustfmt::skip] mod names;
+ mod parse;
+ mod text;
+@@ -28,9 +29,41 @@
+     // Keyed by the element that uses a reference rather than the one that sets it, so that an
+     // inherited reference stays valid outside the cycle it closes.
+     circular_references: HashSet<(NodeId, AId)>,
++    /// Oxtrope: what the parser did to get it.
++    work: limits::Work,
++    /// Oxtrope: for each node a bit per [`DECORATIONS`] that its `text-decoration` sets, and
++    /// [`AROUND`] bits further those that it or an element around it sets.
++    decorations: Vec<u8>,
++    /// Oxtrope: what it draws.
++    pub(crate) drawn: limits::Drawn,
+ }
+ 
++/// The lines of `text-decoration`, by their bit in `Document::decorations`.
++pub(crate) const DECORATIONS: [&str; 3] = ["underline", "overline", "line-through"];
++const AROUND: usize = 4;
++
+ impl<'input> Document<'input> {
++    /// Oxtrope: read once, not again for every part of a text inside.
++    fn read_decorations(&mut self) {
++        for node in &self.nodes {
++            let mut own = 0;
++            if let NodeKind::Element { attributes, .. } = &node.kind {
++                let mut attrs = self.attrs[attributes.to_urange()].iter();
++                if let Some(attr) = attrs.find(|a| a.name == AId::TextDecoration) {
++                    for value in attr.value.split(' ') {
++                        let line = DECORATIONS.iter().position(|line| *line == value);
++                        own |= line.map_or(0, |line| 1 << line);
++                    }
++                }
++            }
++            // A parent comes before its children.
++            let around = node
++                .parent
++                .map_or(0, |p| self.decorations[p.get_usize()] >> AROUND);
++            self.decorations.push(own | (own | around) << AROUND);
++        }
++    }
++
+     /// Returns the root node.
+     #[inline]
+     pub fn root<'a>(&'a self) -> SvgNode<'a, 'input> {
+@@ -385,6 +418,17 @@
+         self.find_attribute_impl(aid)?.attribute_impl(aid)
+     }
+ 
++    /// Oxtrope: the element that a decoration of a text part `self` is painted as: the nearest that
++    /// sets it, at the latest the `text`. `line`: its index in [`DECORATIONS`].
++    pub(crate) fn decorated_by(&self, line: usize) -> Option<SvgNode<'a, 'input>> {
++        let bits = |n: &Self| self.doc.decorations[n.id.get_usize()] >> line;
++        if (bits(self) >> AROUND) & 1 == 0 {
++            return None;
++        }
++        self.ancestors()
++            .find(|n| bits(n) & 1 != 0 || n.tag_name() == Some(EId::Text))
++    }
++
+     fn find_attribute_impl(&self, aid: AId) -> Option<SvgNode<'a, 'input>> {
+         if aid.is_inheritable() {
+             for n in self.ancestors() {
+@@ -729,7 +773,7 @@
+     pub fn is_paint_server(&self) -> bool {
+         matches!(
+             self,
+-            EId::LinearGradient | EId::RadialGradient | EId::Pattern
++            EId::LinearGradient | EId::RadialGradient | EId::ConicGradient | EId::Pattern
+         )
+     }
+ }
+@@ -1132,6 +1176,17 @@
+             "color" => Some(BlendMode::Color),
+             "luminosity" => Some(BlendMode::Luminosity),
+             "plus-lighter" if aid == AId::MixBlendMode => Some(BlendMode::PlusLighter),
++            // Oxtrope: the private Porter-Duff modes, only in a COLR glyph's document.
++            _ if aid == AId::MixBlendMode && crate::tree::COLR_DOCUMENT.with(|c| c.get()) => {
++                match value {
++                    crate::tree::COLR_SOURCE_ATOP => Some(BlendMode::SourceAtop),
++                    crate::tree::COLR_DESTINATION_OVER => Some(BlendMode::DestinationOver),
++                    crate::tree::COLR_DESTINATION_OUT => Some(BlendMode::DestinationOut),
++                    crate::tree::COLR_XOR => Some(BlendMode::Xor),
++                    crate::tree::COLR_DESTINATION => Some(BlendMode::Destination),
++                    _ => None,
++                }
++            }
+             _ => None,
+         }
+     }
+--- a/src/parser/svgtree/names.rs
++++ b/src/parser/svgtree/names.rs
+@@ -11,6 +11,8 @@
+     A,
+     Circle,
+     ClipPath,
++    // Oxtrope: the native 2D backend's conic paint server.
++    ConicGradient,
+     Defs,
+     Ellipse,
+     FeBlend,
+@@ -137,16 +139,26 @@
+ 
+ impl EId {
+     pub(crate) fn from_str(text: &str) -> Option<EId> {
++        // Oxtrope: `conicGradient` is outside the generated table.
++        if text == CONIC_GRADIENT {
++            return Some(EId::ConicGradient);
++        }
+         ELEMENTS.get(text).cloned()
+     }
+ 
+     /// Returns the original string.
+     #[inline(never)]
+     pub fn to_str(self) -> &'static str {
++        if self == EId::ConicGradient {
++            return CONIC_GRADIENT;
++        }
+         ELEMENTS.key(&self)
+     }
+ }
+ 
++/// Oxtrope: the name of [`EId::ConicGradient`].
++const CONIC_GRADIENT: &str = "conicGradient";
++
+ impl std::fmt::Debug for EId {
+     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+         write!(f, "{}", self.to_str())
+@@ -193,6 +205,8 @@
+     EdgeMode,
+     Elevation,
+     EnableBackground,
++    // Oxtrope: the angles of `conicGradient` (outside the generated table, as `EId::ConicGradient`).
++    EndAngle,
+     Exponent,
+     Fill,
+     FillOpacity,
+@@ -317,6 +331,8 @@
+     SpecularConstant,
+     SpecularExponent,
+     SpreadMethod,
++    // Oxtrope: see `EndAngle`.
++    StartAngle,
+     StartOffset,
+     StdDeviation,
+     StitchTiles,
+@@ -640,15 +656,29 @@
+ 
+ impl AId {
+     pub(crate) fn from_str(text: &str) -> Option<AId> {
++        // Oxtrope: the angles of `conicGradient` are outside the generated table.
++        match text {
++            START_ANGLE => return Some(AId::StartAngle),
++            END_ANGLE => return Some(AId::EndAngle),
++            _ => {}
++        }
+         ATTRIBUTES.get(text).cloned()
+     }
+ 
+     /// Returns the original string.
+     #[inline(never)]
+     pub fn to_str(self) -> &'static str {
+-        ATTRIBUTES.key(&self)
++        match self {
++            AId::StartAngle => START_ANGLE,
++            AId::EndAngle => END_ANGLE,
++            _ => ATTRIBUTES.key(&self),
++        }
+     }
+ }
++
++/// Oxtrope: the names of [`AId::StartAngle`] and [`AId::EndAngle`].
++const START_ANGLE: &str = "startAngle";
++const END_ANGLE: &str = "endAngle";
+ 
+ impl std::fmt::Debug for AId {
+     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+--- a/src/parser/svgtree/parse.rs
++++ b/src/parser/svgtree/parse.rs
+@@ -2,12 +2,15 @@
+ // SPDX-License-Identifier: Apache-2.0 OR MIT
+ 
+ use std::collections::{HashMap, HashSet};
++use std::rc::Rc;
+ 
+ use roxmltree::Error;
+ use simplecss::Declaration;
+ use svgtypes::FontShorthand;
+ 
+-use super::{AId, Attribute, Document, EId, NodeData, NodeId, NodeKind, ShortRange, SvgNode};
++use super::{
++    AId, Attribute, Document, EId, NodeData, NodeId, NodeKind, ShortRange, SvgNode, limits,
++};
+ 
+ const SVG_NS: &str = "http://www.w3.org/2000/svg";
+ const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
+@@ -19,8 +22,10 @@
+         xml: &roxmltree::Document<'input>,
+         injected_stylesheet: Option<&'input str>,
+         max_depth: u32,
+-    ) -> Result<Document<'input>, Error> {
+-        parse(xml, injected_stylesheet, max_depth)
++        images: &HashMap<String, limits::Drawn>,
++        max_steps: u64,
++    ) -> Result<Document<'input>, crate::Error> {
++        parse(xml, injected_stylesheet, max_depth, images, max_steps)
+     }
+ 
+     pub(crate) fn append(&mut self, parent_id: NodeId, kind: NodeKind) -> NodeId {
+@@ -55,6 +60,7 @@
+         value: roxmltree::StringStorage<'input>,
+         important: bool,
+     ) {
++        self.work.bytes += value.len() as u64;
+         self.attrs.push(Attribute {
+             name,
+             value,
+@@ -67,12 +73,17 @@
+     xml: &roxmltree::Document<'input>,
+     injected_stylesheet: Option<&'input str>,
+     max_depth: u32,
+-) -> Result<Document<'input>, Error> {
++    images: &HashMap<String, limits::Drawn>,
++    max_steps: u64,
++) -> Result<Document<'input>, crate::Error> {
+     let mut doc = Document {
+         nodes: Vec::new(),
+         attrs: Vec::new(),
+         links: HashMap::new(),
+         circular_references: HashSet::new(),
++        work: limits::Work::new(max_steps),
++        decorations: Vec::new(),
++        drawn: limits::Drawn::default(),
+     };
+ 
+     // build a map of id -> node for resolve_href
+@@ -83,6 +94,13 @@
+         }
+     }
+ 
++    // Oxtrope: once, not again for each `use` around a `use`.
++    let uses: UseTargets = xml
++        .descendants()
++        .filter(|n| parse_tag_name(*n) == Some(EId::Use))
++        .filter_map(|n| Some((n.id(), resolve_href(n, &id_map)?)))
++        .collect();
++
+     // Add a root node.
+     doc.nodes.push(NodeData {
+         parent: None,
+@@ -94,7 +112,7 @@
+     let style_texts = style_texts(xml);
+     let style_sheet = resolve_css(&style_texts, injected_stylesheet);
+ 
+-    parse_xml_node_children(
++    let parsed = parse_xml_node_children(
+         xml.root(),
+         xml.root(),
+         doc.root().id,
+@@ -103,17 +121,20 @@
+         0,
+         max_depth,
+         &mut doc,
+-        &id_map,
+-    )?;
++        &uses,
++    );
++    // Oxtrope: past a limit of its own the parser stops with an error that does not say which.
++    doc.work.check()?;
++    parsed?;
+ 
+     // Check that the root element is `svg`.
+     match doc.root().first_element_child() {
+         Some(child) => {
+             if child.tag_name() != Some(EId::Svg) {
+-                return Err(roxmltree::Error::NoRootNode);
++                return Err(Error::NoRootNode.into());
+             }
+         }
+-        None => return Err(roxmltree::Error::NoRootNode),
++        None => return Err(Error::NoRootNode.into()),
+     }
+ 
+     let mut links = HashMap::new();
+@@ -123,8 +144,12 @@
+         }
+     }
+     doc.links = links;
++    doc.read_decorations();
+ 
++    // Oxtrope: the bytes first, since the search reads the references.
++    let read = limits::Read::new(&doc)?;
+     doc.circular_references = find_circular_references(&doc);
++    doc.drawn = limits::drawn(&doc, &read, max_depth, images)?;
+ 
+     Ok(doc)
+ }
+@@ -145,12 +170,12 @@
+     parent: roxmltree::Node<'_, 'input>,
+     origin: roxmltree::Node,
+     parent_id: NodeId,
+-    style_sheet: &simplecss::StyleSheet,
++    style_sheet: &StyleSheet,
+     ignore_ids: bool,
+     depth: u32,
+     max_depth: u32,
+     doc: &mut Document<'input>,
+-    id_map: &HashMap<&str, roxmltree::Node<'_, 'input>>,
++    uses: &UseTargets<'_, 'input>,
+ ) -> Result<(), Error> {
+     for node in parent.children() {
+         parse_xml_node(
+@@ -162,7 +187,7 @@
+             depth,
+             max_depth,
+             doc,
+-            id_map,
++            uses,
+         )?;
+     }
+ 
+@@ -173,12 +198,12 @@
+     node: roxmltree::Node<'_, 'input>,
+     origin: roxmltree::Node,
+     parent_id: NodeId,
+-    style_sheet: &simplecss::StyleSheet,
++    style_sheet: &StyleSheet,
+     ignore_ids: bool,
+     depth: u32,
+     max_depth: u32,
+     doc: &mut Document<'input>,
+-    id_map: &HashMap<&str, roxmltree::Node<'_, 'input>>,
++    uses: &UseTargets<'_, 'input>,
+ ) -> Result<(), Error> {
+     if depth > max_depth {
+         return Err(Error::NodesLimitReached);
+@@ -211,7 +236,7 @@
+             depth + 1,
+             max_depth,
+             doc,
+-            id_map,
++            uses,
+         )?;
+     } else {
+         parse_xml_node_children(
+@@ -223,7 +248,7 @@
+             depth + 1,
+             max_depth,
+             doc,
+-            id_map,
++            uses,
+         )?;
+     }
+ 
+@@ -234,15 +259,18 @@
+     xml_node: roxmltree::Node<'_, 'input>,
+     parent_id: NodeId,
+     tag_name: EId,
+-    style_sheet: &simplecss::StyleSheet,
++    style_sheet: &StyleSheet,
+     ignore_ids: bool,
+     doc: &mut Document<'input>,
+ ) -> Result<NodeId, Error> {
++    let steps = doc.work.steps.clone();
+     let attrs_start_idx = doc.attrs.len();
+     let mut href_idx: Option<usize> = None;
+ 
+     // Copy presentational attributes first.
+     for attr in xml_node.attributes() {
++        // Oxtrope: read for every copy that a `use` makes, whether kept or not.
++        doc.work.bytes += attr.name().len() as u64;
+         match attr.namespace() {
+             None | Some(SVG_NS) | Some(XLINK_NS) | Some(XML_NAMESPACE_NS) => {}
+             _ => continue,
+@@ -305,7 +333,14 @@
+         }
+     }
+ 
++    // Split a `style` attribute (Oxtrope: read for every copy too).
++    let style = xml_node.attribute_node("style");
++    doc.work.bytes += style.map_or(0, |style| style.value().len() as u64);
++
+     let mut insert_attribute = |aid, value: roxmltree::StringStorage<'input>, important: bool| {
++        if doc.work.exceeded() {
++            return;
++        }
+         // Check that attribute already exists.
+         let idx = doc.attrs[attrs_start_idx..]
+             .iter_mut()
+@@ -348,20 +383,17 @@
+     };
+ 
+     // Apply CSS.
++    steps.add(style_sheet.rules.len());
+     for rule in &style_sheet.rules {
+-        if rule.selector.matches(&XmlNode(xml_node)) {
+-            for declaration in &rule.declarations {
+-                write_declaration(
+-                    declaration,
+-                    roxmltree::StringStorage::new_owned,
+-                    &mut insert_attribute,
+-                );
++        if rule.selector.matches(&XmlNode(xml_node, &steps)) {
++            steps.add(rule.attributes.len());
++            for (aid, value, important) in rule.attributes.iter() {
++                insert_attribute(*aid, value.clone(), *important);
+             }
+         }
+     }
+ 
+-    // Split a `style` attribute.
+-    if let Some(style) = xml_node.attribute_node("style") {
++    if let Some(style) = style {
+         match style.value_storage() {
+             roxmltree::StringStorage::Borrowed(value) => write_declarations(
+                 value,
+@@ -376,7 +408,7 @@
+         }
+     }
+ 
+-    if doc.nodes.len() > 1_000_000 {
++    if doc.nodes.len() > 1_000_000 || doc.work.exceeded() {
+         return Err(Error::NodesLimitReached);
+     }
+ 
+@@ -497,9 +529,11 @@
+ fn resolve_inherit(parent_id: NodeId, aid: AId, doc: &mut Document) -> bool {
+     if aid.is_inheritable() {
+         // Inheritable attributes can inherit a value from an any ancestor.
++        let steps = &doc.work.steps;
+         let node_id = doc
+             .get(parent_id)
+             .ancestors()
++            .inspect(|_| steps.add(1))
+             .find(|n| n.has_attribute(aid))
+             .map(|n| n.id);
+         if let Some(node_id) = node_id {
+@@ -617,14 +651,14 @@
+     node: roxmltree::Node<'_, 'input>,
+     origin: roxmltree::Node,
+     parent_id: NodeId,
+-    style_sheet: &simplecss::StyleSheet,
++    style_sheet: &StyleSheet,
+     depth: u32,
+     max_depth: u32,
+     doc: &mut Document<'input>,
+-    id_map: &HashMap<&str, roxmltree::Node<'_, 'input>>,
++    uses: &UseTargets<'_, 'input>,
+ ) -> Result<(), Error> {
+-    let link = match resolve_href(node, id_map) {
+-        Some(v) => v,
++    let link = match uses.get(&node.id()) {
++        Some(v) => *v,
+         None => return Ok(()),
+     };
+ 
+@@ -664,8 +698,8 @@
+         .skip(1)
+         .filter(|n| n.has_tag_name((SVG_NS, "use")))
+     {
+-        if let Some(link2) = resolve_href(link_child, id_map) {
+-            if link2 == node || link2 == link {
++        if let Some(link2) = uses.get(&link_child.id()) {
++            if *link2 == node || *link2 == link {
+                 is_recursive = true;
+                 break;
+             }
+@@ -689,7 +723,7 @@
+         depth + 1,
+         max_depth,
+         doc,
+-        id_map,
++        uses,
+     )
+ }
+ 
+@@ -710,43 +744,88 @@
+         .collect()
+ }
+ 
+-fn resolve_css<'a>(
+-    style_texts: &'a [String],
+-    style_sheet: Option<&'a str>,
+-) -> simplecss::StyleSheet<'a> {
++/// Oxtrope: what each `use` refers to.
++type UseTargets<'a, 'input> = HashMap<roxmltree::NodeId, roxmltree::Node<'a, 'input>>;
++
++/// Oxtrope: the rules in the order of the sheet, their declarations read once, not again for each
++/// element a rule matches.
++pub(crate) struct StyleSheet<'a> {
++    rules: Vec<Rule<'a>>,
++}
++
++struct Rule<'a> {
++    selector: simplecss::Selector<'a>,
++    /// Shared by the rules of a list of selectors.
++    attributes: Rc<[(AId, roxmltree::StringStorage<'static>, bool)]>,
++}
++
++fn resolve_css<'a>(style_texts: &'a [String], style_sheet: Option<&'a str>) -> StyleSheet<'a> {
+     let mut sheet = simplecss::StyleSheet::new();
+ 
+     // Injected style sheets do not override internal ones (we mimic the logic of rsvg-convert),
+     // so we need to parse it first.
+-    if let Some(style_sheet) = style_sheet {
+-        sheet.parse_more(style_sheet);
+-    }
++    // Oxtrope: sorted once, not again for each `style` element.
++    sheet.parse_all(
++        style_sheet
++            .into_iter()
++            .chain(style_texts.iter().map(String::as_str)),
++    );
+ 
+-    for text in style_texts {
+-        sheet.parse_more(text);
++    let mut read = HashMap::new();
++    let rules = sheet.rules.iter().map(|rule| {
++        let attributes = read.entry(rule.declarations.as_ptr()).or_insert_with(|| {
++            let mut attributes = Vec::new();
++            for declaration in rule.declarations.iter() {
++                write_declaration(
++                    declaration,
++                    roxmltree::StringStorage::new_owned,
++                    &mut |aid, value, important| attributes.push((aid, value, important)),
++                );
++            }
++            attributes.into()
++        });
++        Rule {
++            selector: rule.selector.clone(),
++            attributes: Rc::clone(attributes),
++        }
++    });
++    StyleSheet {
++        rules: rules.collect(),
+     }
+-
+-    sheet
+ }
+ 
+-struct XmlNode<'a, 'input: 'a>(roxmltree::Node<'a, 'input>);
++/// Oxtrope: with the steps of matching it. Past their limit it has no parent and no sibling, so
++/// that a selector which tries every combination of ancestors ends.
++struct XmlNode<'a, 'input: 'a>(roxmltree::Node<'a, 'input>, &'a limits::Steps);
+ 
+ impl simplecss::Element for XmlNode<'_, '_> {
+     fn parent_element(&self) -> Option<Self> {
+-        self.0.parent_element().map(XmlNode)
++        if self.1.exceeded() {
++            return None;
++        }
++        self.0.parent_element().map(|n| XmlNode(n, self.1))
+     }
+ 
+     fn prev_sibling_element(&self) -> Option<Self> {
+-        self.0.prev_sibling_element().map(XmlNode)
++        if self.1.exceeded() {
++            return None;
++        }
++        let mut nodes = self.0.prev_siblings().skip(1).inspect(|_| self.1.add(1));
++        nodes.find(|n| n.is_element()).map(|n| XmlNode(n, self.1))
+     }
+ 
+     fn has_local_name(&self, local_name: &str) -> bool {
++        self.1.add(1);
+         self.0.tag_name().name() == local_name
+     }
+ 
+     fn attribute_matches(&self, local_name: &str, operator: simplecss::AttributeOperator) -> bool {
++        self.1.add(1 + self.0.attributes().len() / 8);
+         match self.0.attribute(local_name) {
+-            Some(value) => operator.matches(value),
++            Some(value) => {
++                self.1.add(value.len() / 16);
++                operator.matches(value)
++            }
+             None => false,
+         }
+     }
+--- a/src/parser/svgtree/text.rs
++++ b/src/parser/svgtree/text.rs
+@@ -12,7 +12,7 @@
+ pub(crate) fn parse_svg_text_element<'input>(
+     parent: roxmltree::Node<'_, 'input>,
+     parent_id: NodeId,
+-    style_sheet: &simplecss::StyleSheet,
++    style_sheet: &super::parse::StyleSheet,
+     doc: &mut Document<'input>,
+ ) -> Result<(), Error> {
+     debug_assert_eq!(parent.tag_name().name(), "text");
+@@ -40,14 +40,13 @@
+ fn parse_svg_text_element_impl<'input>(
+     parent: roxmltree::Node<'_, 'input>,
+     parent_id: NodeId,
+-    style_sheet: &simplecss::StyleSheet,
++    style_sheet: &super::parse::StyleSheet,
+     space: XmlSpace,
+     doc: &mut Document<'input>,
+ ) -> Result<(), Error> {
+     for node in parent.children() {
+         if node.is_text() {
+-            let text = trim_text(node.text().unwrap(), space);
+-            doc.append(parent_id, NodeKind::Text(text));
++            append_text(node.text().unwrap(), space, parent_id, doc)?;
+             continue;
+         }
+ 
+@@ -87,9 +86,8 @@
+                 .or_else(|| node.attribute("href"));
+ 
+             if let Some(href) = link_value {
+-                if let Some(text) = resolve_tref_text(node.document(), href) {
+-                    let text = trim_text(&text, space);
+-                    doc.append(node_id, NodeKind::Text(text));
++                if let Some(text) = resolve_tref_text(node.document(), href, &doc.work.steps) {
++                    append_text(&text, space, node_id, doc)?;
+                 }
+             }
+         } else {
+@@ -100,11 +98,35 @@
+     Ok(())
+ }
+ 
+-fn resolve_tref_text(xml: &roxmltree::Document, href: &str) -> Option<String> {
++/// Oxtrope: counts the text as it is read, since what it is trimmed to can be far shorter.
++fn append_text(
++    text: &str,
++    space: XmlSpace,
++    parent_id: NodeId,
++    doc: &mut Document,
++) -> Result<(), Error> {
++    doc.work.bytes += text.len() as u64;
++    if doc.work.exceeded() {
++        return Err(Error::NodesLimitReached);
++    }
++    let mut text = trim_text(text, space);
++    text.shrink_to_fit();
++    doc.append(parent_id, NodeKind::Text(text));
++    Ok(())
++}
++
++fn resolve_tref_text(
++    xml: &roxmltree::Document,
++    href: &str,
++    steps: &super::limits::Steps,
++) -> Option<String> {
++    // Oxtrope: every `tref` looks through the document.
++    let count = |_: &roxmltree::Node| steps.add(1);
++
+     let id = svgtypes::IRI::from_str(href).ok()?.0;
+ 
+     // Find linked element in the original tree.
+-    let node = xml.descendants().find(|n| n.attribute("id") == Some(id))?;
++    let node = xml.descendants().inspect(count).find(|n| n.attribute("id") == Some(id))?;
+ 
+     // `tref` should be linked to an SVG element.
+     super::parse::parse_tag_name(node)?;
+@@ -118,6 +140,7 @@
+     // for text nodes in element children therefore we will get duplicates.
+     let text: String = node
+         .descendants()
++        .inspect(count)
+         .filter(|n| n.is_text())
+         .filter_map(|n| n.text())
+         .collect();
+--- a/src/parser/text.rs
++++ b/src/parser/text.rs
+@@ -152,6 +152,8 @@
+     split_chunk: bool,
+     text_flow: TextFlow,
+     chunks: Vec<TextChunk>,
++    /// Oxtrope patch: the `<text>` element's `direction` is `rtl`.
++    rtl: bool,
+ }
+ 
+ fn collect_text_chunks(
+@@ -166,6 +168,7 @@
+         split_chunk: false,
+         text_flow: TextFlow::Linear,
+         chunks: Vec::new(),
++        rtl: text_node.find_attribute::<&str>(AId::Direction) == Some("rtl"),
+     };
+ 
+     collect_text_chunks_impl(text_node, pos_list, state, cache, &mut iter_state);
+@@ -332,6 +335,7 @@
+                     spans: vec![span2],
+                     text_flow: iter_state.text_flow.clone(),
+                     text: c.to_string(),
++                    rtl: iter_state.rtl,
+                 });
+             } else if is_new_span {
+                 // Add this span to the last text chunk.
+@@ -798,33 +802,16 @@
+     state: &converter::State,
+     cache: &mut converter::Cache,
+ ) -> TextDecoration {
+-    // Checks if a decoration is present in a single node.
+-    fn find_decoration(node: SvgNode, value: &str) -> bool {
+-        if let Some(str_value) = node.attribute::<&str>(AId::TextDecoration) {
+-            str_value.split(' ').any(|v| v == value)
+-        } else {
+-            false
+-        }
+-    }
+-
+     // The algorithm is as follows: First, we check whether the given text decoration appears in ANY
+     // ancestor, i.e. it can also appear in ancestors outside of the <text> element. If the text
+     // decoration is declared somewhere, it means that this tspan will have it. However, we still
+     // need to find the corresponding fill/stroke for it. To do this, we iterate through all
+     // ancestors (i.e. tspans) until we find the text decoration declared. If not, we will
+     // stop at latest at the text node, and use its fill, stroke and paint order.
+-    let mut gen_style = |text_decoration: &str| {
+-        if !tspan
+-            .ancestors()
+-            .any(|n| find_decoration(n, text_decoration))
+-        {
+-            return None;
+-        }
++    // Oxtrope: both read from the document (`decorated_by`), which splits each value once.
++    let [underline, overline, line_through] = [0, 1, 2].map(|line| {
++        let node = tspan.decorated_by(line)?;
+ 
+-        let node = tspan
+-            .ancestors()
+-            .find(|n| find_decoration(*n, text_decoration) || n.tag_name() == Some(EId::Text))?;
+-
+         Some(TextDecorationStyle {
+             fill: style::resolve_fill(node, true, state, cache),
+             stroke: style::resolve_stroke(node, true, state, cache),
+@@ -832,12 +819,12 @@
+                 node.find_attribute(AId::PaintOrder).unwrap_or_default(),
+             ),
+         })
+-    };
++    });
+ 
+     TextDecoration {
+-        underline: gen_style("underline"),
+-        overline: gen_style("overline"),
+-        line_through: gen_style("line-through"),
++        underline,
++        overline,
++        line_through,
+     }
+ }
+ 
+--- a/src/text/cache.rs
++++ b/src/text/cache.rs
+@@ -8,7 +8,7 @@
+ use skrifa::font::glyph::bitmap::{BitmapSource, Pixels};
+ use skrifa::font::glyph::outline::{DrawOptions, PathSink};
+ use skrifa::raw::TableProvider as _;
+-use skrifa::raw::types::{Matrix, NameId};
++use skrifa::raw::types::Matrix;
+ use skrifa::{DrawMemory, Tag};
+ use svgtypes::Color;
+ use tiny_skia_path::{NonZeroRect, Size, Transform};
+@@ -146,6 +146,75 @@
+     }
+ }
+ 
++/// Oxtrope: which colour data a colour glyph is drawn from, in `flatten`'s order.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum ColorGlyphKind {
++    /// A COLR (v0 or v1) glyph, converted to SVG paints.
++    Colr,
++    /// An `SVG ` table document.
++    Svg,
++    /// A PNG bitmap of the largest strike (`sbix` or `CBDT`).
++    Bitmap,
++}
++
++/// Oxtrope: a colour glyph as `flatten` draws it: the node `flatten` puts in the glyph's group, and
++/// the transform from that node's space to the glyph's own space (font units, y down, the origin at
++/// the glyph's origin), which `flatten` writes as the group's transform after the glyph's
++/// (`PositionedGlyph::transform`).
++#[derive(Clone, Debug)]
++pub struct ColorGlyph {
++    /// The colour data it is drawn from.
++    pub kind: ColorGlyphKind,
++    /// The glyph's node.
++    pub node: Node,
++    /// From the node's space to the glyph's space.
++    pub transform: Transform,
++}
++
++/// Oxtrope: glyph `glyph` of `font` (the face at the variation coordinates its glyphs are drawn at)
++/// as `flatten` draws a colour glyph, in its order: a COLR glyph, else an `SVG ` table document,
++/// else a PNG bitmap of the largest strike; `None` for a glyph `flatten` draws by its outline
++/// (canvas draws the same node). The transforms are `flatten`'s (`PositionedGlyph::colr_transform`,
++/// `svg_transform`, `sbix_transform` and `cbdt_transform`) without the glyph's own.
++pub fn color_glyph(font: &skrifa::Font, glyph: GlyphId) -> Option<ColorGlyph> {
++    if !font.color_glyphs().is_empty() {
++        if let Some(tree) = colr(font, glyph) {
++            return Some(ColorGlyph {
++                kind: ColorGlyphKind::Colr,
++                node: Node::Group(Box::new(tree.root)),
++                transform: Transform::from_scale(1.0, -1.0),
++            });
++        }
++    }
++    if font.tables().svg().is_ok() {
++        if let Some(node) = svg(font, glyph) {
++            return Some(ColorGlyph {
++                kind: ColorGlyphKind::Svg,
++                node,
++                transform: Transform::default(),
++            });
++        }
++    }
++    if font.bitmap_strikes().is_empty() {
++        return None;
++    }
++    let img = raster(font, glyph)?;
++    let upem = f32::from(font.tables().head().ok()?.units_per_em());
++    let s = upem / f32::from(img.pixels_per_em);
++    let transform = if img.is_sbix {
++        Transform::from_translate(img.bearing_x, -img.bearing_y)
++            .pre_concat(Transform::from_scale(s, s))
++            .pre_translate(f32::from(img.x), -img.image.size.height() - f32::from(img.y))
++    } else {
++        Transform::from_scale(s, s).pre_translate(f32::from(img.x), -f32::from(img.y))
++    };
++    Some(ColorGlyph {
++        kind: ColorGlyphKind::Bitmap,
++        node: Node::Image(Box::new(img.image)),
++        transform,
++    })
++}
++
+ impl LoadedFont {
+     fn new(data: FontData) -> Option<Self> {
+         let font = skrifa::Font::new(data.data.clone(), data.index)?;
+@@ -256,13 +325,8 @@
+     // No size selects the largest image available.
+     let image = font.bitmap_strikes().select_bitmap(glyph_id.into(), None)?;
+ 
+-    // Follows vello:
+-    // https://github.com/linebender/vello/blob/717a485dabd16249fae739a755a3da3ea4a8f69a/glifo/src/glyph.rs#L1322-L1367
+-    let (bearing_x, bearing_y) = if is_apple_color_emoji(font) {
+-        (0.0, -(font.metrics().units_per_em as f32) / 8.0)
+-    } else {
+-        (image.x_bearing() as f32, image.y_bearing() as f32)
+-    };
++    // Oxtrope: placed by the font's own data for every font (no rule keyed to a font's name).
++    let (bearing_x, bearing_y) = (image.x_bearing() as f32, image.y_bearing() as f32);
+ 
+     match image.pixels() {
+         Pixels::Png(data) => Some(BitmapImage {
+@@ -292,15 +356,6 @@
+     }
+ }
+ 
+-fn is_apple_color_emoji(font: &skrifa::Font) -> bool {
+-    font.names()
+-        .get(NameId::POSTSCRIPT_NAME)
+-        .is_some_and(|name| {
+-            name.iter()
+-                .any(|name| name.name().chars().eq("AppleColorEmoji".chars()))
+-        })
+-}
+-
+ fn svg(font: &skrifa::Font, glyph_id: GlyphId) -> Option<Node> {
+     // SEE: https://docs.rs/read-fonts/latest/read_fonts/tables/svg/type.Svg.html
+ 
+@@ -363,10 +418,13 @@
+     color_glyph.paint(&mut glyph_painter).ok()?;
+     svg.end_element();
+ 
+-    Tree::from_data(
++    // Oxtrope: this document's private blend mode names are read.
++    crate::tree::COLR_DOCUMENT.with(|c| c.set(true));
++    let tree = Tree::from_data(
+         svg.end_document().as_bytes(),
+         &Options::default(),
+         &Resolvers::default(),
+-    )
+-    .ok()
++    );
++    crate::tree::COLR_DOCUMENT.with(|c| c.set(false));
++    tree.ok()
+ }
+--- a/src/text/colr.rs
++++ b/src/text/colr.rs
+@@ -240,16 +240,51 @@
+         self.svg.end_element();
+     }
+ 
++    /// Oxtrope: a sweep paint as Oxtrope's `conicGradient` (`tree::ConicGradient`).
++    ///
++    /// `skrifa` gives the angles negated (its clockwise direction, `start <= end`, the stops
++    /// reversed where it swapped them), measured from +x in the font's space (y up). In the
++    /// conic's own space an angle runs from straight up (-y) towards +x; the reflection
++    /// `(x, y) -> (-y, -x)` about the center turns that into the angle negated from +x in the
++    /// font's space, so the conic takes `skrifa`'s angles as they are and draws the font's
++    /// counter-clockwise sweep, one turn from +x.
+     fn paint_sweep_gradient(
+         &mut self,
+-        _c0: Point<f32>,
+-        _start_angle: f32,
+-        _end_angle: f32,
+-        _color_stops: &[ColorStop],
+-        _extend: Extend,
++        c0: Point<f32>,
++        start_angle: f32,
++        end_angle: f32,
++        color_stops: &[ColorStop],
++        extend: Extend,
+     ) {
+-        // Sweep gradients are not supported.
+-        // TODO: surface warning without printing to stdout
++        let gradient_id = format!("cg{}", self.gradient_index);
++        self.gradient_index += 1;
++
++        let (cx, cy) = (c0.x, c0.y);
++        let reflect = tiny_skia_path::Transform::from_row(0.0, -1.0, -1.0, 0.0, cx + cy, cx + cy);
++        let ts = to_tsp_transform(paint_transform(self.outline_transform, self.transform))
++            .pre_concat(reflect);
++        let gradient_transform = Matrix::from_elements([ts.sx, ts.ky, ts.kx, ts.sy, ts.tx, ts.ty]);
++
++        self.svg.start_element("conicGradient");
++        self.svg.write_attribute("id", &gradient_id);
++        self.svg.write_attribute("cx", &cx);
++        self.svg.write_attribute("cy", &cy);
++        self.svg.write_attribute("startAngle", &start_angle);
++        self.svg.write_attribute("endAngle", &end_angle);
++        self.svg.write_attribute("gradientUnits", &"userSpaceOnUse");
++        self.svg.write_spread_method_attribute(extend);
++        self.svg
++            .write_transform_attribute("gradientTransform", gradient_transform);
++        self.write_gradient_stops(color_stops);
++        self.svg.end_element();
++
++        self.svg.start_element("path");
++        self.svg
++            .write_attribute_fmt("fill", format_args!("url(#{})", gradient_id));
++        self.svg
++            .write_transform_attribute("transform", self.outline_transform);
++        self.svg.write_attribute("d", self.path_buf);
++        self.svg.end_element();
+     }
+ }
+ 
+@@ -552,6 +587,17 @@
+             CompositeMode::HslSaturation => "saturation",
+             CompositeMode::HslColor => "color",
+             CompositeMode::HslLuminosity => "luminosity",
++            // Oxtrope: the bounded Porter-Duff modes (each leaves the backdrop as it is where the
++            // source is transparent, so the source's layer bounds do not matter), the last four as
++            // private names. The unbounded ones (`clear`, `src`, `src_in`, `dest_in`, `src_out`,
++            // `dest_atop`) stay "normal" here: Oxtrope refuses a glyph with one (code 2) before
++            // drawing it.
++            CompositeMode::Plus => "plus-lighter",
++            CompositeMode::SrcAtop => crate::tree::COLR_SOURCE_ATOP,
++            CompositeMode::DestOver => crate::tree::COLR_DESTINATION_OVER,
++            CompositeMode::DestOut => crate::tree::COLR_DESTINATION_OUT,
++            CompositeMode::Xor => crate::tree::COLR_XOR,
++            CompositeMode::Dest => crate::tree::COLR_DESTINATION,
+             _ => {
+                 // Unsupported blend mode
+                 // TODO: support other blend modes
+--- a/src/text/flatten.rs
++++ b/src/text/flatten.rs
+@@ -77,6 +77,16 @@
+         for glyph in &span.positioned_glyphs {
+             // A (best-effort conversion of a) COLR glyph.
+             if let Some(tree) = fonts.colr(glyph.font, glyph.id, variations.clone()) {
++                // Oxtrope: the outlines before a COLR glyph are drawn before it, as before an SVG
++                // or bitmap glyph.
++                push_outline_paths(
++                    span,
++                    &mut span_builder,
++                    &mut new_children,
++                    rendering_mode,
++                    abs_transform,
++                );
++
+                 let mut group = Group {
+                     transform: glyph.colr_transform(),
+                     ..Group::empty()
+--- a/src/text/layout.rs
++++ b/src/text/layout.rs
+@@ -1,7 +1,7 @@
+ // Copyright 2022 the Resvg Authors
+ // SPDX-License-Identifier: Apache-2.0 OR MIT
+ 
+-use std::collections::{HashMap, HashSet};
++use std::collections::HashMap;
+ use std::num::NonZeroU16;
+ use std::sync::Arc;
+ 
+@@ -10,9 +10,10 @@
+ use strict_num::NonZeroPositiveF32;
+ use tiny_skia_path::{NonZeroRect, Transform};
+ use unicode_script::UnicodeScript;
++use unicode_segmentation::UnicodeSegmentation;
+ 
+ use super::cache::{FontCache, FontInstance, with_optical_sizing};
+-use crate::tree::{BBox, IsValidLength};
++use crate::tree::BBox;
+ use crate::{
+     AlignmentBaseline, ApproxZeroUlps, BaselineShift, DominantBaseline, Fill, FillRule, Font,
+     FontKey, FontResolver, GlyphId, LengthAdjust, PaintOrder, Path, ShapeRendering, Stroke, Text,
+@@ -44,9 +45,31 @@
+     /// The font the glyph should be taken from. Its data is available via
+     /// [`Tree::font`](crate::Tree::font).
+     pub font: FontKey,
++    /// Oxtrope patch: the byte index in its chunk's text where the glyph's cluster starts.
++    cluster_byte: usize,
++    /// Oxtrope patch: the advance of the glyph's cluster, letter and word spacing included.
++    cluster_advance: f32,
+ }
+ 
+ impl PositionedGlyph {
++    /// Oxtrope patch: the byte index in its chunk's text where the glyph's cluster starts; the
++    /// glyphs of one cluster share it.
++    pub fn cluster_byte(&self) -> usize {
++        self.cluster_byte
++    }
++
++    /// Oxtrope patch: the advance of the glyph's cluster in user units, letter and word spacing
++    /// included.
++    pub fn cluster_advance(&self) -> f32 {
++        self.cluster_advance
++    }
++
++    /// Oxtrope patch: the transform of the glyph's cluster within its span (its origin on the
++    /// baseline), before the span's transform.
++    pub fn cluster_transform(&self) -> Transform {
++        self.cluster_ts
++    }
++
+     /// Returns the font size for this glyph.
+     pub fn font_size(&self) -> f32 {
+         self.font_size
+@@ -140,6 +163,11 @@
+     pub visible: bool,
+     /// The glyphs that make up the span.
+     pub positioned_glyphs: Vec<PositionedGlyph>,
++    /// Oxtrope patch: the ascent of the span's font at its size (above the baseline, the value
++    /// its baselines are resolved with).
++    pub ascent: f32,
++    /// Oxtrope patch: the descent of the span's font at its size (negative below the baseline).
++    pub descent: f32,
+     /// An underline text decoration of the span.
+     /// Needs to be rendered before all glyphs.
+     pub underline: Option<Box<Path>>,
+@@ -243,13 +271,38 @@
+             }
+         }
+ 
++        // Oxtrope patch: the bidi levels of a decorated chunk ([`collect_decoration_spans`]).
++        let decorated = chunk.spans.iter().any(|s| {
++            s.decoration.underline.is_some()
++                || s.decoration.overline.is_some()
++                || s.decoration.line_through.is_some()
++        });
++        let levels = if decorated {
++            bidi_levels(&chunk.text, chunk.level())
++        } else {
++            Vec::new()
++        };
++
++        // Oxtrope patch: what every span of the chunk needs of its clusters, worked out once.
++        let order = ByteOrder::new(clusters.iter().map(|c| c.byte_idx));
++        let boxes = cluster_boxes(&clusters);
++        let mut chunk_bbox: Option<(Transform, Option<NonZeroRect>)> = None;
++
+         for span in &chunk.spans {
+             let font = match fonts.resolved.get(&span.font) {
+                 Some(v) => v,
+                 None => continue,
+             };
+ 
+-            let decoration_spans = collect_decoration_spans(span, &clusters);
++            let decoration = &span.decoration;
++            let decoration_spans = if decoration.underline.is_some()
++                || decoration.overline.is_some()
++                || decoration.line_through.is_some()
++            {
++                collect_decoration_spans(span, &clusters, &order, &chunk.text, &levels)
++            } else {
++                Vec::new()
++            };
+ 
+             let mut span_ts = text_ts;
+             span_ts = span_ts.pre_translate(x, y);
+@@ -322,16 +375,34 @@
+                 fill.rule = FillRule::NonZero;
+             }
+ 
+-            if let Some((span_fragments, span_bbox)) = convert_span(span, &clusters, span_ts) {
++            let span_bbox = match chunk_bbox {
++                Some((ts, bbox)) if ts == span_ts => bbox,
++                _ => {
++                    let bbox = boxes.as_ref().and_then(|boxes| {
++                        let boxes = boxes.clone().transform(span_ts)?;
++                        boxes.compute_tight_bounds()?.to_non_zero_rect()
++                    });
++                    chunk_bbox = Some((span_ts, bbox));
++                    bbox
++                }
++            };
++            if let Some(span_bbox) = span_bbox {
++                let span_fragments = order
++                    .visual(span.start..span.end)
++                    .into_iter()
++                    .map(|i| &clusters[i])
++                    .filter(|c| c.visible)
++                    .cloned();
+                 bbox = bbox.expand(span_bbox);
+ 
+                 let positioned_glyphs = span_fragments
+-                    .into_iter()
+                     .flat_map(|mut gc| {
+                         let cluster_ts = gc.transform();
++                        let advance = gc.advance;
+                         gc.glyphs.iter_mut().for_each(|pg| {
+                             pg.cluster_ts = cluster_ts;
+                             pg.span_ts = span_ts;
++                            pg.cluster_advance = advance;
+                         });
+                         gc.glyphs
+                     })
+@@ -346,6 +417,8 @@
+                     font_optical_sizing: span.font_optical_sizing,
+                     visible: span.visible,
+                     positioned_glyphs,
++                    ascent: font.ascent(span.font_size.get()),
++                    descent: font.descent(span.font_size.get()),
+                     underline,
+                     overline,
+                     line_through,
+@@ -370,12 +443,9 @@
+     Some((spans, bbox))
+ }
+ 
+-fn convert_span(
+-    span: &TextSpan,
+-    clusters: &[GlyphCluster],
+-    text_ts: Transform,
+-) -> Option<(Vec<GlyphCluster>, NonZeroRect)> {
+-    let mut span_clusters = vec![];
++/// The boxes of a chunk's visible clusters (Oxtrope patch: apart from the spans, which each used
++/// to work them out again).
++fn cluster_boxes(clusters: &[GlyphCluster]) -> Option<tiny_skia_path::Path> {
+     let mut bboxes_builder = tiny_skia_path::PathBuilder::new();
+ 
+     for cluster in clusters {
+@@ -383,10 +453,6 @@
+             continue;
+         }
+ 
+-        if span_contains(span, cluster.byte_idx) {
+-            span_clusters.push(cluster.clone());
+-        }
+-
+         let mut advance = cluster.advance;
+         if advance <= 0.0 {
+             advance = 1.0;
+@@ -400,42 +466,138 @@
+         }
+     }
+ 
+-    let mut bboxes = bboxes_builder.finish()?;
+-    bboxes = bboxes.transform(text_ts)?;
+-    let bbox = bboxes.compute_tight_bounds()?.to_non_zero_rect()?;
++    bboxes_builder.finish()
++}
+ 
+-    Some((span_clusters, bbox))
++/// Glyphs or clusters by the byte they start at (Oxtrope patch): a text has as many spans and runs
++/// as characters at worst, so none of them may look through all its glyphs.
++struct ByteOrder(Vec<(usize, usize)>);
++
++impl ByteOrder {
++    /// `starts`: in visual order.
++    fn new(starts: impl Iterator<Item = ByteIndex>) -> Self {
++        let mut order: Vec<_> = starts.enumerate().map(|(i, b)| (b.value(), i)).collect();
++        order.sort_unstable();
++        Self(order)
++    }
++
++    /// Those that start in `bytes`, as (byte, visual index) by byte.
++    fn starting_in(&self, bytes: std::ops::Range<usize>) -> &[(usize, usize)] {
++        let from = self.0.partition_point(|(b, _)| *b < bytes.start);
++        let to = self.0.partition_point(|(b, _)| *b < bytes.end);
++        &self.0[from..to.max(from)]
++    }
++
++    /// The visual indices of those that start in `bytes`, in visual order.
++    fn visual(&self, bytes: std::ops::Range<usize>) -> Vec<usize> {
++        let mut indices: Vec<_> = self.starting_in(bytes).iter().map(|(_, i)| *i).collect();
++        indices.sort_unstable();
++        indices
++    }
++
++    /// Whether one starts at `byte`.
++    fn starts(&self, byte: usize) -> bool {
++        !self.starting_in(byte..byte + 1).is_empty()
++    }
++
++    /// The last start at or before `byte`.
++    fn start_of(&self, byte: usize) -> usize {
++        let after = self.0.partition_point(|(b, _)| *b <= byte);
++        after.checked_sub(1).map_or(byte, |i| self.0[i].0)
++    }
++
++    /// The first start after `byte`, else `len`.
++    fn end_of(&self, byte: usize, len: usize) -> usize {
++        let after = self.0.partition_point(|(b, _)| *b <= byte);
++        self.0.get(after).map_or(len, |(b, _)| *b)
++    }
+ }
+ 
+-fn collect_decoration_spans(span: &TextSpan, clusters: &[GlyphCluster]) -> Vec<DecorationSpan> {
++/// Oxtrope patch: a cluster whose graphemes lie in more than one span (a ligature across a span
++/// boundary) is split into equal parts, one per grapheme in visual order (`levels`: the chunk's
++/// bidi levels by byte), and each part belongs to the span of its grapheme, so a span's decoration
++/// covers its own graphemes; upstream gave the whole cluster to the span of its first byte.
++fn collect_decoration_spans(
++    span: &TextSpan,
++    clusters: &[GlyphCluster],
++    order: &ByteOrder,
++    text: &str,
++    levels: &[unicode_bidi::Level],
++) -> Vec<DecorationSpan> {
+     let mut spans = Vec::new();
+ 
+     let mut started = false;
+-    let mut width = 0.0;
++    // Oxtrope patch: the pen's offset from the span's start, and the least and the greatest
++    // offset reached; the span is decorated from the least to the greatest (the extent SVG 2
++    // anchoring uses), also where negative letter or word spacing moves the pen back. Upstream
++    // decorated from the start by the advances' sum.
++    let mut pen = 0.0f32;
++    let (mut lo, mut hi) = (0.0f32, 0.0f32);
+     let mut transform = Transform::default();
++    let extent = |lo: f32, hi: f32, transform: Transform| DecorationSpan {
++        width: hi - lo,
++        transform: transform.pre_translate(lo, 0.0),
++    };
+ 
+-    for cluster in clusters {
+-        if span_contains(span, cluster.byte_idx) {
+-            if started && cluster.has_relative_shift {
+-                started = false;
+-                spans.push(DecorationSpan { width, transform });
++    // Only the clusters that have a part in the span; any other ends the decoration.
++    let mut previous = None;
++    for i in order.visual(order.start_of(span.start)..span.end) {
++        let cluster = &clusters[i];
++        if started && previous.is_some_and(|p| p + 1 != i) {
++            started = false;
++            spans.push(extent(lo, hi, transform));
++        }
++        previous = Some(i);
++
++        if started && cluster.has_relative_shift && span_contains(span, cluster.byte_idx) {
++            started = false;
++            spans.push(extent(lo, hi, transform));
++        }
++
++        // The cluster's parts in visual order: (offset, width, in the span).
++        let start = cluster.byte_idx.value();
++        let end = order.end_of(start, text.len());
++        let graphemes: Vec<bool> = text
++            .get(start..end)
++            .unwrap_or("")
++            .grapheme_indices(true)
++            .map(|(i, _)| span_contains(span, ByteIndex::new(start + i)))
++            .collect();
++        let first = span_contains(span, cluster.byte_idx);
++        let parts: Vec<(f32, f32, bool)> = if graphemes.iter().all(|g| *g == first) {
++            vec![(0.0, cluster.advance, first)]
++        } else {
++            let part = cluster.advance / graphemes.len() as f32;
++            let mut inside = graphemes;
++            if levels.get(start).is_some_and(|l| l.is_rtl()) {
++                inside.reverse();
+             }
++            inside
++                .into_iter()
++                .enumerate()
++                .map(|(k, g)| (k as f32 * part, part, g))
++                .collect()
++        };
+ 
+-            if !started {
+-                width = cluster.advance;
+-                started = true;
+-                transform = cluster.transform;
+-            } else {
+-                width += cluster.advance;
++        for (offset, part, inside) in parts {
++            if inside {
++                if !started {
++                    (pen, lo, hi) = (0.0, 0.0, 0.0);
++                    started = true;
++                    transform = cluster.transform.pre_translate(offset, 0.0);
++                }
++                pen += part;
++                lo = lo.min(pen);
++                hi = hi.max(pen);
++            } else if started {
++                spans.push(extent(lo, hi, transform));
++                started = false;
+             }
+-        } else if started {
+-            spans.push(DecorationSpan { width, transform });
+-            started = false;
+         }
+     }
+ 
+     if started {
+-        spans.push(DecorationSpan { width, transform });
++        spans.push(extent(lo, hi, transform));
+     }
+ 
+     spans
+@@ -449,7 +611,11 @@
+     decoration_spans: &[DecorationSpan],
+     transform: Transform,
+ ) -> Option<Path> {
+-    debug_assert!(!decoration_spans.is_empty());
++    // Oxtrope patch: a span where no cluster starts (its characters in a ligature that starts in
++    // the span before it) has no decoration of its own; upstream asserted it had some.
++    if decoration_spans.is_empty() {
++        return None;
++    }
+ 
+     let thickness = font.underline_thickness(span.font_size.get());
+ 
+@@ -537,22 +703,29 @@
+     chunk: &TextChunk,
+     offset: usize,
+     clusters: &[GlyphCluster],
+-) -> (Vec<(f32, f32)>, Vec<usize>) {
++) -> (Vec<(f32, f32)>, Vec<usize>, Vec<usize>) {
+     // `dx` and `dy` shift a character and all the characters after it in logical order,
+     // while the clusters are in visual order, which differs in right-to-left text.
+     let mut logical_order: Vec<usize> = (0..clusters.len()).collect();
+     logical_order.sort_by_key(|&i| clusters[i].byte_idx.value());
+ 
+     let mut shifts = vec![(0.0, 0.0); clusters.len()];
++    // Oxtrope patch: the characters are counted once, along the text, not for each cluster.
++    let mut code_points = vec![0; clusters.len()];
++    let mut chars = chunk.text.char_indices().map(|(i, _)| i).peekable();
++    let mut cp = offset;
+     let (mut shift_x, mut shift_y) = (0.0, 0.0);
+     for &i in &logical_order {
+-        let cp = offset + clusters[i].byte_idx.code_point_at(&chunk.text);
++        while chars.next_if(|c| *c < clusters[i].byte_idx.value()).is_some() {
++            cp += 1;
++        }
++        code_points[i] = cp;
+         shift_x += text.dx.get(cp).cloned().unwrap_or(0.0);
+         shift_y += text.dy.get(cp).cloned().unwrap_or(0.0);
+         shifts[i] = (shift_x, shift_y);
+     }
+ 
+-    (shifts, logical_order)
++    (shifts, logical_order, code_points)
+ }
+ 
+ fn resolve_clusters_positions_horizontal(
+@@ -562,7 +735,8 @@
+     writing_mode: WritingMode,
+     clusters: &mut [GlyphCluster],
+ ) -> (f32, f32) {
+-    let (mut shifts, logical_order) = resolve_relative_shifts(text, chunk, offset, clusters);
++    let (mut shifts, logical_order, code_points) =
++        resolve_relative_shifts(text, chunk, offset, clusters);
+     let first = logical_order[0];
+     let last = logical_order[logical_order.len() - 1];
+ 
+@@ -590,11 +764,9 @@
+         advance += cluster.advance;
+     }
+ 
+-    let mut x = shifts[first].0 - left + process_anchor(chunk.anchor, right - left);
++    let mut x = shifts[first].0 - left + process_anchor(chunk.physical_anchor(), right - left);
+ 
+-    for (cluster, (shift_x, shift_y)) in clusters.iter_mut().zip(&shifts) {
+-        let cp = offset + cluster.byte_idx.code_point_at(&chunk.text);
+-
++    for ((cluster, (shift_x, shift_y)), cp) in clusters.iter_mut().zip(&shifts).zip(code_points) {
+         cluster.transform = cluster.transform.pre_translate(x + shift_x, *shift_y);
+ 
+         if let Some(angle) = text.rotate.get(cp).cloned() {
+@@ -665,7 +837,7 @@
+     let mut last_x = 0.0;
+     let mut last_y = 0.0;
+ 
+-    let (shifts, _) = resolve_relative_shifts(text, chunk, char_offset, clusters);
++    let (shifts, _, code_points) = resolve_relative_shifts(text, chunk, char_offset, clusters);
+ 
+     // In the text path mode, chunk's x/y coordinates provide an additional offset along the path.
+     // The X coordinate is used in a horizontal mode, and Y in vertical.
+@@ -675,10 +847,17 @@
+     };
+ 
+     let start_offset =
+-        chunk_offset + path.start_offset + process_anchor(chunk.anchor, clusters_length(clusters));
++        chunk_offset
++            + path.start_offset
++            + process_anchor(chunk.physical_anchor(), clusters_length(clusters));
+ 
+     let normals = collect_normals(text, clusters, &shifts, &path.path, start_offset);
+-    for ((cluster, normal), (_, dy)) in clusters.iter_mut().zip(normals).zip(shifts) {
++    for (((cluster, normal), (_, dy)), cp) in clusters
++        .iter_mut()
++        .zip(normals)
++        .zip(shifts)
++        .zip(code_points)
++    {
+         let (x, y, angle) = match normal {
+             Some(normal) => (normal.x, normal.y, normal.angle),
+             None => {
+@@ -699,8 +878,6 @@
+         cluster.transform = cluster.transform.pre_translate(x - half_width, y);
+         cluster.transform = cluster.transform.pre_rotate_at(angle, half_width, 0.0);
+ 
+-        let cp = char_offset + cluster.byte_idx.code_point_at(&chunk.text);
+-
+         let baseline_shift = chunk_span_at(chunk, cluster.byte_idx)
+             .map(|span| {
+                 let font = match fonts_cache.get(&span.font) {
+@@ -916,11 +1093,12 @@
+     // but some can use `ﬁ` (U+FB01) instead.
+     // Meaning that during merging we have to overwrite not individual glyphs, but clusters.
+ 
+-    // Glyph splitting assigns distinct glyphs to the same index in the original text, we need to
+-    // store previously used indices to make sure we do not re-use the same index while overwriting
+-    // span glyphs.
+-    let mut positions = HashSet::new();
+-
++    // Oxtrope patch: shaping breaks where the shaping font changes ([`font_breaks`]).
++    let breaks = font_breaks(chunk, fonts);
++    // Oxtrope patch: the whole text shaped once per span font (its font, size, small caps,
++    // kerning and optical sizing), so spans that differ only in paint share it.
++    type ShapingKey<'a> = (&'a Font, f32, bool, bool, crate::FontOpticalSizing);
++    let mut shaped: Vec<(ShapingKey<'_>, Vec<Glyph>, ByteOrder)> = Vec::new();
+     let mut glyphs = Vec::new();
+     for span in &chunk.spans {
+         let font = match fonts.resolved.get(&span.font) {
+@@ -928,62 +1106,93 @@
+             None => continue,
+         };
+ 
+-        let tmp_glyphs = shape_text(
+-            &chunk.text,
+-            font,
+-            span.small_caps,
+-            span.apply_kerning,
++        let key: ShapingKey<'_> = (
+             &span.font,
+             span.font_size.get(),
++            span.small_caps,
++            span.apply_kerning,
+             span.font_optical_sizing,
+-            resolver,
+-            fonts,
+         );
++        let known = shaped.iter().position(|(k, ..)| *k == key);
++        let index = known.unwrap_or_else(|| {
++            let g = shape_text(
++                &chunk.text,
++                font.clone(),
++                span.small_caps,
++                span.apply_kerning,
++                &span.font,
++                span.font_size.get(),
++                span.font_optical_sizing,
++                // Oxtrope patch: the chunk's paragraph level (`direction`).
++                chunk.level(),
++                &breaks,
++                resolver,
++                fonts,
++            );
++            let order = ByteOrder::new(g.iter().map(|g| g.byte_idx));
++            shaped.push((key, g, order));
++            shaped.len() - 1
++        });
++        let (_, tmp_glyphs, tmp_order) = &shaped[index];
+ 
+         // Do nothing with the first run.
+         if glyphs.is_empty() {
+-            glyphs = tmp_glyphs;
++            glyphs = tmp_glyphs.clone();
+             continue;
+         }
++        // Oxtrope patch: nor while every span has the font of the first.
++        if shaped.len() == 1 {
++            continue;
++        }
+ 
+-        positions.clear();
+-
+-        // Overwrite span's glyphs.
+-        let mut iter = tmp_glyphs.into_iter();
+-        while let Some(new_glyph) = iter.next() {
+-            if !span_contains(span, new_glyph.byte_idx) {
++        // Overwrite span's glyphs (Oxtrope patch): each block of base glyphs whose clusters start
++        // in the span covers the bytes from its first cluster to the next base cluster after it, and
++        // is replaced by the span font's glyphs of those bytes ([`slice_glyphs`]), so clusters with
++        // another glyph count than the base (ligatures) are neither lost nor drawn twice.
++        let levels = bidi_levels(&chunk.text, chunk.level());
++        let base_order = ByteOrder::new(glyphs.iter().map(|g| g.byte_idx));
++        let mut merged = Vec::with_capacity(glyphs.len());
++        let mut i = 0;
++        while i < glyphs.len() {
++            if !span_contains(span, glyphs[i].byte_idx) {
++                merged.push(glyphs[i].clone());
++                i += 1;
+                 continue;
+             }
+-
+-            let Some(idx) = glyphs
+-                .iter()
+-                .position(|g| g.byte_idx == new_glyph.byte_idx)
+-                .filter(|pos| !positions.contains(pos))
+-            else {
+-                continue;
+-            };
+-
+-            positions.insert(idx);
+-
+-            let prev_cluster_len = glyphs[idx].cluster_len;
+-            if prev_cluster_len < new_glyph.cluster_len {
+-                // If the new font represents the same cluster with fewer glyphs
+-                // then remove remaining glyphs.
+-                for _ in 1..new_glyph.cluster_len {
+-                    glyphs.remove(idx + 1);
+-                }
+-            } else if prev_cluster_len > new_glyph.cluster_len {
+-                // If the new font represents the same cluster with more glyphs
+-                // then insert them after the current one.
+-                for j in 1..prev_cluster_len {
+-                    if let Some(g) = iter.next() {
+-                        glyphs.insert(idx + j, g);
+-                    }
+-                }
++            let start = i;
++            while i < glyphs.len() && span_contains(span, glyphs[i].byte_idx) {
++                i += 1;
+             }
+-
+-            glyphs[idx] = new_glyph;
++            let lo = glyphs[start..i]
++                .iter()
++                .map(|g| g.byte_idx.value())
++                .min()
++                .unwrap_or(0);
++            let hi = glyphs[start..i]
++                .iter()
++                .map(|g| g.byte_idx.value())
++                .max()
++                .unwrap_or(0);
++            let end = base_order.end_of(hi, chunk.text.len());
++            let level = levels.get(lo).copied();
++            let sub_breaks = breaks_in(&breaks, lo..end);
++            merged.extend(slice_glyphs(&chunk.text, lo..end, tmp_glyphs, tmp_order, |sub| {
++                shape_text(
++                    sub,
++                    font.clone(),
++                    span.small_caps,
++                    span.apply_kerning,
++                    &span.font,
++                    span.font_size.get(),
++                    span.font_optical_sizing,
++                    level,
++                    &sub_breaks,
++                    resolver,
++                    fonts,
++                )
++            }));
+         }
++        glyphs = merged;
+     }
+ 
+     // Convert glyphs to clusters.
+@@ -1002,7 +1211,11 @@
+ }
+ 
+ fn apply_length_adjust(chunk: &TextChunk, clusters: &mut [GlyphCluster]) {
++    if chunk.spans.iter().all(|span| span.text_length.is_none()) {
++        return;
++    }
+     let is_horizontal = matches!(chunk.text_flow, TextFlow::Linear);
++    let order = ByteOrder::new(clusters.iter().map(|c| c.byte_idx));
+ 
+     for span in &chunk.spans {
+         let target_width = match span.text_length {
+@@ -1011,15 +1224,10 @@
+         };
+ 
+         let mut width = 0.0;
+-        let mut cluster_indexes = Vec::new();
+-        for i in span.start..span.end {
+-            if let Some(index) = clusters.iter().position(|c| c.byte_idx.value() == i) {
+-                cluster_indexes.push(index);
+-            }
+-        }
+-        // Complex scripts can have multi-codepoint clusters therefore we have to remove duplicates.
+-        cluster_indexes.sort();
+-        cluster_indexes.dedup();
++        let mut cluster_indexes = order.starting_in(span.start..span.end).to_vec();
++        cluster_indexes.dedup_by_key(|(byte, _)| *byte);
++        let mut cluster_indexes: Vec<usize> = cluster_indexes.iter().map(|(_, i)| *i).collect();
++        cluster_indexes.sort_unstable();
+ 
+         for i in &cluster_indexes {
+             // Use the original cluster `width` and not `advance`.
+@@ -1126,13 +1334,9 @@
+                     cluster.advance += span.letter_spacing;
+                 }
+ 
+-                // If the cluster advance became negative - clear it.
+-                // This is an UB so we can do whatever we want, and we mimic Chrome's behavior.
+-                if !cluster.advance.is_valid_length() {
+-                    cluster.width = 0.0;
+-                    cluster.advance = 0.0;
+-                    cluster.glyphs = vec![];
+-                }
++                // Oxtrope patch: a cluster whose advance the spacing makes negative keeps its
++                // glyphs and its negative advance (CSS Text 3 allows negative spacing); upstream
++                // dropped the cluster with its glyphs.
+             }
+         }
+     }
+@@ -1183,7 +1387,7 @@
+         // but the later one will have an offset from the "current position".
+         // So we have to keep an advance.
+         // TODO: should be done only inside a single text span
+-        let ts = Transform::from_translate(x + glyph.dx as f32, -glyph.dy as f32);
++        let ts = Transform::from_translate(x + glyph.dx, -glyph.dy);
+ 
+         positioned_glyphs.push(PositionedGlyph {
+             glyph_ts: ts,
+@@ -1196,11 +1400,14 @@
+             font: glyph.font.key,
+             text: glyph.text.clone(),
+             id: glyph.id,
++            cluster_byte: glyphs[0].byte_idx.value(),
++            // Set with the cluster's transform.
++            cluster_advance: 0.0,
+         });
+ 
+-        x += glyph.width as f32;
++        x += glyph.width;
+ 
+-        let glyph_width = glyph.width as f32 * sx;
++        let glyph_width = glyph.width * sx;
+         advance += glyph_width;
+         if glyph_width > width {
+             width = glyph_width;
+@@ -1311,7 +1518,106 @@
+     })
+ }
+ 
++/// The byte offsets in a chunk's text where the shaping font changes (Oxtrope patch): a span
++/// boundary between two spans that differ in their face, its variations, size, small caps, kerning
++/// or optical sizing (or a span and text outside any span). Each same-font segment is shaped apart,
++/// with the text around it in its bidi run as context (joining), so no pair across two fonts gets a
++/// kerning or a contextual substitution of either font; the chunk stays one text for bidi.
++fn font_breaks(chunk: &TextChunk, fonts: &FontCache) -> Vec<usize> {
++    type Shaping<'a> = (
++        Option<FontKey>,
++        &'a [crate::FontVariation],
++        f32,
++        bool,
++        bool,
++        crate::FontOpticalSizing,
++    );
++    let shaping = |byte: usize| -> Option<Shaping<'_>> {
++        let span = chunk_span_at(chunk, ByteIndex::new(byte))?;
++        Some((
++            fonts.resolved.get(&span.font).map(|f| f.key),
++            &span.font.variations,
++            span.font_size.get(),
++            span.small_caps,
++            span.apply_kerning,
++            span.font_optical_sizing,
++        ))
++    };
++    let mut breaks: Vec<usize> = chunk
++        .spans
++        .iter()
++        .flat_map(|s| [s.start, s.end])
++        .filter(|b| *b > 0 && *b < chunk.text.len() && shaping(b - 1) != shaping(*b))
++        .collect();
++    breaks.sort_unstable();
++    breaks.dedup();
++    breaks
++}
++
++/// The breaks inside `range` (Oxtrope patch).
++fn breaks_inside<'a>(breaks: &'a [usize], range: &std::ops::Range<usize>) -> &'a [usize] {
++    let from = breaks.partition_point(|b| *b <= range.start);
++    let to = breaks.partition_point(|b| *b < range.end);
++    &breaks[from..to.max(from)]
++}
++
++/// The breaks inside `range`, as offsets from its start (Oxtrope patch).
++fn breaks_in(breaks: &[usize], range: std::ops::Range<usize>) -> Vec<usize> {
++    let inside = breaks_inside(breaks, &range).iter();
++    inside.map(|b| b - range.start).collect()
++}
++
++/// The bidi embedding level of each byte of `text` (Oxtrope patch), with `level` (else LTR) as
++/// the paragraph level, as [`shape_text_with_font`] resolves it.
++fn bidi_levels(text: &str, level: Option<unicode_bidi::Level>) -> Vec<unicode_bidi::Level> {
++    unicode_bidi::BidiInfo::new(text, Some(level.unwrap_or_else(unicode_bidi::Level::ltr))).levels
++}
++
++/// The glyphs of the bytes `range` of `text` (Oxtrope patch): those of `whole` (the whole text
++/// shaped with one font, in visual order; `order`: its [`ByteOrder`]) whose clusters start in `range` when `range` begins and
++/// ends on cluster boundaries of `whole`; otherwise `reshape` of the bytes alone, moved to `range`.
++fn slice_glyphs(
++    text: &str,
++    range: std::ops::Range<usize>,
++    whole: &[Glyph],
++    order: &ByteOrder,
++    reshape: impl FnOnce(&str) -> Vec<Glyph>,
++) -> Vec<Glyph> {
++    if order.starts(range.start) && (range.end == text.len() || order.starts(range.end)) {
++        let glyphs = order.visual(range).into_iter();
++        return glyphs.map(|i| whole[i].clone()).collect();
++    }
++    reshape(&text[range.clone()])
++        .into_iter()
++        .map(|mut g| {
++            g.byte_idx = ByteIndex::new(g.byte_idx.value() + range.start);
++            g
++        })
++        .collect()
++}
++
++thread_local! {
++    static SHAPE_TEXT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
++}
++
++/// Oxtrope patch, for tests: how many times this thread ran [`shape_text`] (each a text shaped
++/// in one span font, with its fallback).
++#[doc(hidden)]
++pub fn shape_text_calls() -> usize {
++    SHAPE_TEXT_CALLS.with(std::cell::Cell::get)
++}
++
++/// Shaping steps per font unit (Oxtrope patch): `harfrust` returns whole steps.
++const SUBUNITS: i32 = 64;
++
+ /// Text shaping with font fallback.
++///
++/// Oxtrope patch: the fallback is per grapheme cluster (CSS Fonts 4 §5.4, cluster matching).
++/// A cluster with a glyph the span's font lacks is drawn from the first fallback font that has a
++/// glyph for every codepoint of the cluster, otherwise from the first font (the span's included)
++/// that has its base character. Only those clusters are replaced; consecutive clusters drawn from
++/// the same fallback font are shaped together. The text is shaped apart at `breaks` (byte offsets,
++/// [`font_breaks`]).
+ pub(crate) fn shape_text(
+     text: &str,
+     font: Arc<ResolvedFont>,
+@@ -1320,83 +1626,155 @@
+     span_font: &Font,
+     font_size: f32,
+     font_optical_sizing: crate::FontOpticalSizing,
++    level: Option<unicode_bidi::Level>,
++    breaks: &[usize],
+     resolver: &dyn FontResolver,
+     fonts: &mut FontCache,
+ ) -> Vec<Glyph> {
++    SHAPE_TEXT_CALLS.with(|c| c.set(c.get() + 1));
+     let variations = &span_font.variations;
+-    let shaping_variations = with_optical_sizing(variations, font_optical_sizing, font_size);
++    let shaping_variations: Vec<crate::FontVariation> =
++        with_optical_sizing(variations, font_optical_sizing, font_size).collect();
++    let shape_at = |text: &str,
++                    font: Arc<ResolvedFont>,
++                    level: Option<unicode_bidi::Level>,
++                    breaks: &[usize],
++                    fonts: &mut FontCache| {
++        shape_text_with_font(
++            text,
++            font,
++            small_caps,
++            apply_kerning,
++            shaping_variations.iter().copied(),
++            font_size,
++            level,
++            breaks,
++            fonts,
++        )
++        .unwrap_or_default()
++    };
++    // A cluster shaped alone, to see whether a font covers it.
++    let shape = |text: &str, font: Arc<ResolvedFont>, fonts: &mut FontCache| {
++        shape_at(text, font, None, &[], fonts)
++    };
++    let covered = |glyphs: &[Glyph]| !glyphs.is_empty() && glyphs.iter().all(|g| !g.is_missing());
+ 
+-    let mut glyphs = shape_text_with_font(
+-        text,
+-        font.clone(),
+-        small_caps,
+-        apply_kerning,
+-        shaping_variations.clone(),
+-        fonts,
+-    )
+-    .unwrap_or_default();
++    let mut glyphs = shape_at(text, font.clone(), level, breaks, fonts);
+ 
+-    // Remember all fonts used for shaping.
+-    let mut used_fonts = vec![font.key];
++    // Clusters in glyph order: (glyph range, byte range).
++    let order = ByteOrder::new(glyphs.iter().map(|g| g.byte_idx));
++    let clusters: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> =
++        GlyphClusters::new(&glyphs)
++            .map(|(range, idx)| (range, idx.value()..order.end_of(idx.value(), text.len())))
++            .collect();
+ 
+-    // Loop until all glyphs become resolved or until no more fonts are left.
+-    'outer: loop {
+-        let mut missing = None;
+-        for glyph in &glyphs {
+-            if glyph.is_missing() {
+-                missing = Some(glyph.byte_idx.char_from(text));
+-                break;
+-            }
++    // The font of each cluster that has a missing glyph (`None`: keep the span's font).
++    let mut resolved: HashMap<FontKey, Arc<ResolvedFont>> = HashMap::new();
++    let mut decided: HashMap<String, Option<FontKey>> = HashMap::new();
++    let mut faces: Vec<Option<FontKey>> = Vec::with_capacity(clusters.len());
++    for (range, bytes) in &clusters {
++        if !glyphs[range.clone()].iter().any(|g| g.is_missing()) {
++            faces.push(None);
++            continue;
+         }
+-
+-        if let Some(c) = missing {
+-            let fallback_font = match resolver
+-                .select_fallback(c, span_font, &used_fonts)
+-                .filter(|key| !used_fonts.contains(key))
+-                .and_then(|key| resolve_font(key, variations, resolver, fonts))
+-            {
+-                Some(v) => Arc::new(v),
+-                None => break 'outer,
++        let cluster = &text[bytes.clone()];
++        if let Some(face) = decided.get(cluster) {
++            faces.push(*face);
++            continue;
++        }
++        let Some(base) = cluster.chars().next() else {
++            faces.push(None);
++            continue;
++        };
++        let base_text = &cluster[..base.len_utf8()];
++        let mut base_face = covered(&shape(base_text, font.clone(), fonts)).then_some(font.key);
++        let mut chosen = None;
++        let mut tried = vec![font.key];
++        // A bound on the fonts tried per cluster, for resolvers that offer many.
++        while tried.len() <= 32 {
++            let Some(key) = resolver
++                .select_fallback(base, span_font, &tried)
++                .filter(|key| !tried.contains(key))
++            else {
++                break;
+             };
+-
+-            // Shape again, using a new font.
+-            let fallback_glyphs = shape_text_with_font(
+-                text,
+-                fallback_font.clone(),
+-                small_caps,
+-                apply_kerning,
+-                shaping_variations.clone(),
+-                fonts,
+-            )
+-            .unwrap_or_default();
+-
+-            let all_matched = fallback_glyphs.iter().all(|g| !g.is_missing());
+-            if all_matched {
+-                // Replace all glyphs when all of them were matched.
+-                glyphs = fallback_glyphs;
+-                break 'outer;
++            tried.push(key);
++            let candidate = match resolved.get(&key) {
++                Some(f) => f.clone(),
++                None => match resolve_font(key, variations, resolver, fonts) {
++                    Some(f) => {
++                        let f = Arc::new(f);
++                        resolved.insert(key, f.clone());
++                        f
++                    }
++                    None => continue,
++                },
++            };
++            if covered(&shape(cluster, candidate.clone(), fonts)) {
++                chosen = Some(key);
++                break;
+             }
+-
+-            // We assume, that shaping with an any font will produce the same amount of glyphs.
+-            // This is incorrect, but good enough for now.
+-            if glyphs.len() != fallback_glyphs.len() {
+-                break 'outer;
++            if base_face.is_none() && covered(&shape(base_text, candidate, fonts)) {
++                base_face = Some(key);
+             }
++        }
++        let face = chosen.or(base_face).filter(|key| *key != font.key);
++        decided.insert(cluster.to_string(), face);
++        faces.push(face);
++    }
+ 
+-            // TODO: Replace clusters and not glyphs. This should be more accurate.
+-
+-            // Copy new glyphs.
+-            for i in 0..glyphs.len() {
+-                if glyphs[i].is_missing() && !fallback_glyphs[i].is_missing() {
+-                    glyphs[i] = fallback_glyphs[i].clone();
++    if faces.iter().any(Option::is_some) {
++        let levels = bidi_levels(text, level);
++        // Runs of consecutive clusters (in glyph order, adjacent in the text) of one face (`None`:
++        // the span's).
++        let mut runs: Vec<(Option<FontKey>, std::ops::Range<usize>)> = Vec::new();
++        let mut i = 0;
++        while i < clusters.len() {
++            let face = faces[i];
++            let mut bytes = clusters[i].1.clone();
++            i += 1;
++            while i < clusters.len() && faces[i] == face {
++                let next = &clusters[i].1;
++                if next.start == bytes.end {
++                    bytes.end = next.end;
++                } else if next.end == bytes.start {
++                    bytes.start = next.start;
++                } else {
++                    break;
+                 }
++                i += 1;
+             }
+-
+-            // Remember this font.
+-            used_fonts.push(fallback_font.key);
+-        } else {
+-            break 'outer;
++            runs.push((face, bytes));
+         }
++        // Oxtrope patch: each face shapes the whole text once, broken at the font changes and at
++        // every run's bounds with the rest of its bidi run as context (joining), so a run keeps its
++        // bidi level and joining but no kerning pair or substitution crosses into or out of a
++        // fallback face; a run whose bytes are not whole clusters there is shaped alone.
++        let mut cuts: Vec<usize> = breaks.to_vec();
++        cuts.extend(
++            runs.iter()
++                .flat_map(|(_, b)| [b.start, b.end])
++                .filter(|b| *b > 0 && *b < text.len()),
++        );
++        cuts.sort_unstable();
++        cuts.dedup();
++        let mut whole: HashMap<Option<FontKey>, (Vec<Glyph>, ByteOrder)> = HashMap::new();
++        let mut out = Vec::with_capacity(glyphs.len());
++        for (face, bytes) in runs {
++            let run_font = face.map_or_else(|| font.clone(), |key| resolved[&key].clone());
++            if !whole.contains_key(&face) {
++                let shaped = shape_at(text, run_font.clone(), level, &cuts, fonts);
++                let order = ByteOrder::new(shaped.iter().map(|g| g.byte_idx));
++                whole.insert(face, (shaped, order));
++            }
++            let run_level = levels.get(bytes.start).copied();
++            let run_breaks = breaks_in(&cuts, bytes.clone());
++            let (whole, order) = &whole[&face];
++            out.extend(slice_glyphs(text, bytes, whole, order, |sub| {
++                shape_at(sub, run_font, run_level, &run_breaks, fonts)
++            }));
++        }
++        glyphs = out;
+     }
+ 
+     // Warn about missing glyphs.
+@@ -1418,12 +1796,20 @@
+ /// Converts a text into a list of glyph IDs.
+ ///
+ /// This function will do the BIDI reordering and text shaping.
++///
++/// Oxtrope patch: shaped at [`SUBUNITS`] steps per font unit, so advances and offsets of a
++/// variable font instance keep their fraction of a unit, and with the font size as the point size of
++/// the AAT `trak` table (px read as points). A bidi run is shaped in pieces split at `breaks` (byte
++/// offsets in `text`, [`font_breaks`]), each with the rest of its run as pre- and post-context.
+ fn shape_text_with_font(
+     text: &str,
+     font: Arc<ResolvedFont>,
+     small_caps: bool,
+     apply_kerning: bool,
+     variations: impl IntoIterator<Item = crate::FontVariation>,
++    font_size: f32,
++    level: Option<unicode_bidi::Level>,
++    breaks: &[usize],
+     fonts: &mut FontCache,
+ ) -> Option<Vec<Glyph>> {
+     use harfrust::{Buffer, Feature, ShapePlan, ShapePlanKey, ShaperFont, Tag};
+@@ -1434,13 +1820,22 @@
+         ..
+     } = fonts.get(font.key)?.instance(variations);
+ 
+-    let bidi_info = unicode_bidi::BidiInfo::new(text, Some(unicode_bidi::Level::ltr()));
++    // Oxtrope patch: in a face without `GDEF`, combining marks get no advance ([`zero_marks`]).
++    let no_gdef = {
++        use skrifa::raw::TableProvider;
++        hr_font.tables().gdef().is_err()
++    };
++
++    // Oxtrope patch: the paragraph level of a run shaped apart from its text is the run's level.
++    let bidi_info =
++        unicode_bidi::BidiInfo::new(text, Some(level.unwrap_or_else(unicode_bidi::Level::ltr)));
+     let paragraph = &bidi_info.paragraphs[0];
+     let line = paragraph.range.clone();
+ 
+     let mut glyphs = Vec::new();
+ 
+-    let shaper = ShaperFont::new(hr_font);
++    let shaper =
++        ShaperFont::new(hr_font).with_scale(i32::from(font.units_per_em.get()) * SUBUNITS);
+ 
+     let mut features = Vec::new();
+     if small_caps {
+@@ -1451,84 +1846,153 @@
+     }
+ 
+     let (levels, runs) = bidi_info.visual_runs(paragraph, line);
+-    for run in runs.iter() {
+-        let sub_text = &text[run.clone()];
+-        if sub_text.is_empty() {
++    for bidi_run in runs.iter() {
++        if bidi_run.is_empty() {
+             continue;
+         }
++        let ltr = levels[bidi_run.start].is_ltr();
++        // Oxtrope patch: the run's pieces between breaks, in visual order.
++        let mut cuts = vec![bidi_run.start];
++        cuts.extend_from_slice(breaks_inside(breaks, bidi_run));
++        cuts.push(bidi_run.end);
++        let mut pieces: Vec<std::ops::Range<usize>> = cuts.windows(2).map(|w| w[0]..w[1]).collect();
++        if !ltr {
++            pieces.reverse();
++        }
++        for run in pieces {
++            let sub_text = &text[run.clone()];
++            if sub_text.is_empty() {
++                continue;
++            }
+ 
+-        let ltr = levels[run.start].is_ltr();
+-        let direction = if ltr {
+-            harfrust::Direction::LeftToRight
+-        } else {
+-            harfrust::Direction::RightToLeft
+-        };
++            let direction = if ltr {
++                harfrust::Direction::LeftToRight
++            } else {
++                harfrust::Direction::RightToLeft
++            };
+ 
+-        let mut buffer = Buffer::new();
+-        buffer.push_str(sub_text);
+-        buffer.set_direction(direction);
++            let mut buffer = Buffer::new();
++            buffer.push_str(sub_text);
++            buffer.set_direction(direction);
++            if run.start > bidi_run.start {
++                buffer.set_pre_context(&text[bidi_run.start..run.start]);
++            }
++            if run.end < bidi_run.end {
++                buffer.set_post_context(&text[run.end..bidi_run.end]);
++            }
+ 
+-        // TODO: explicitly set language?
+-        buffer.guess_segment_properties();
++            // TODO: explicitly set language?
++            buffer.guess_segment_properties();
+ 
+-        let key = ShapePlanKey::new(hr_font, buffer.script(), direction)
+-            .language(buffer.language())
+-            .features(&features);
+-        let plan = match plans.iter().position(|plan| key.matches(plan)) {
+-            Some(index) => &plans[index],
+-            None => {
+-                plans.push(ShapePlan::new(
+-                    hr_font,
+-                    direction,
+-                    buffer.script(),
+-                    buffer.language(),
+-                    &features,
+-                ));
+-                plans.last()?
+-            }
+-        };
++            let key = ShapePlanKey::new(hr_font, buffer.script(), direction)
++                .language(buffer.language())
++                .features(&features);
++            let plan = match plans.iter().position(|plan| key.matches(plan)) {
++                Some(index) => &plans[index],
++                None => {
++                    plans.push(ShapePlan::new(
++                        hr_font,
++                        direction,
++                        buffer.script(),
++                        buffer.language(),
++                        &features,
++                    ));
++                    plans.last()?
++                }
++            };
+ 
+-        harfrust::shape(
+-            &shaper,
+-            &mut buffer,
+-            ShapeOptions::new().features(&features).plan(Some(plan)),
+-        )
+-        .ok()?;
++            harfrust::shape(
++                &shaper,
++                &mut buffer,
++                ShapeOptions::new()
++                    .features(&features)
++                    .plan(Some(plan))
++                    .point_size(Some(font_size)),
++            )
++            .ok()?;
+ 
+-        let positions = buffer.glyph_positions();
+-        let infos = buffer.glyph_infos();
++            let positions = buffer.glyph_positions();
++            let infos = buffer.glyph_infos();
++            let run_first = glyphs.len();
+ 
+-        for i in 0..buffer.len() {
+-            let pos = positions[i];
+-            let info = infos[i];
+-            let idx = run.start + info.cluster as usize;
++            for i in 0..buffer.len() {
++                let pos = positions[i];
++                let info = infos[i];
++                let idx = run.start + info.cluster as usize;
+ 
+-            let start = info.cluster as usize;
++                let start = info.cluster as usize;
+ 
+-            let end = if ltr {
+-                i.checked_add(1)
+-            } else {
+-                i.checked_sub(1)
++                let end = if ltr {
++                    i.checked_add(1)
++                } else {
++                    i.checked_sub(1)
++                }
++                .and_then(|last| infos.get(last))
++                .map_or(sub_text.len(), |info| info.cluster as usize);
++
++                glyphs.push(Glyph {
++                    byte_idx: ByteIndex::new(idx),
++                    text: sub_text[start..end].to_string(),
++                    id: GlyphId(info.glyph_id),
++                    dx: pos.x_offset as f32 / SUBUNITS as f32,
++                    dy: pos.y_offset as f32 / SUBUNITS as f32,
++                    width: pos.x_advance as f32 / SUBUNITS as f32,
++                    font: font.clone(),
++                });
+             }
+-            .and_then(|last| infos.get(last))
+-            .map_or(sub_text.len(), |info| info.cluster as usize);
+ 
+-            glyphs.push(Glyph {
+-                byte_idx: ByteIndex::new(idx),
+-                cluster_len: end.checked_sub(start).unwrap_or(0), // TODO: can fail?
+-                text: sub_text[start..end].to_string(),
+-                id: GlyphId(info.glyph_id),
+-                dx: pos.x_offset,
+-                dy: pos.y_offset,
+-                width: pos.x_advance,
+-                font: font.clone(),
+-            });
++            if no_gdef {
++                zero_marks(&mut glyphs[run_first..], text, run.clone(), ltr);
++            }
+         }
+     }
+ 
+     Some(glyphs)
+ }
+ 
++/// Oxtrope patch: in a face without a `GDEF` table, a glyph of a combining mark (Unicode general
++/// category Mn) gets no advance; its offset moves back by the advance it had, so it stays where it
++/// was drawn relative to the glyph before it. A glyph is a mark's when its cluster has one glyph
++/// per character (no ligature or decomposition), matched in logical order; a mark alone is its own cluster.
++fn zero_marks(glyphs: &mut [Glyph], text: &str, run: std::ops::Range<usize>, ltr: bool) {
++    let order = ByteOrder::new(glyphs.iter().map(|g| g.byte_idx));
++    let mut i = 0;
++    while i < glyphs.len() {
++        let start = glyphs[i].byte_idx.value();
++        let mut j = i;
++        while j < glyphs.len() && glyphs[j].byte_idx.value() == start {
++            j += 1;
++        }
++        let end = order.end_of(start, run.end);
++        let chars: Vec<char> = text.get(start..end).unwrap_or("").chars().collect();
++        if chars.len() == j - i {
++            for (k, glyph) in glyphs[i..j].iter_mut().enumerate() {
++                let c = if ltr { chars[k] } else { chars[chars.len() - 1 - k] };
++                if is_nonspacing_mark(c) && glyph.width != 0.0 {
++                    glyph.dx -= glyph.width;
++                    glyph.width = 0.0;
++                }
++            }
++        }
++        i = j;
++    }
++}
++
++/// Unicode general category Mn (Oxtrope patch), from the `unicode-bidi` data: the characters of
++/// bidi class NSM (Mn and Me) less the enclosing marks (Me), plus the Mn characters of another bidi
++/// class (Unicode 16.0, the version of `unicode-bidi` 0.3.18; both lists checked against the UCD
++/// 16.0.0 `DerivedGeneralCategory.txt` and `DerivedBidiClass.txt`).
++fn is_nonspacing_mark(c: char) -> bool {
++    const ENCLOSING: &[u32] = &[
++        0x0488, 0x0489, 0x1ABE, 0x20DD, 0x20DE, 0x20DF, 0x20E0, 0x20E2, 0x20E3, 0x20E4, 0xA670,
++        0xA671, 0xA672,
++    ];
++    const OTHER_BIDI: &[u32] = &[0x0CBF, 0x0CC6, 0x11A07, 0x11A08, 0x11C3F];
++    let u = c as u32;
++    (unicode_bidi::bidi_class(c) == unicode_bidi::BidiClass::NSM && !ENCLOSING.contains(&u))
++        || OTHER_BIDI.contains(&u)
++}
++
+ /// An iterator over glyph clusters.
+ ///
+ /// Input:  0 2 2 2 3 4 4 5 5
+@@ -1608,20 +2072,17 @@
+     /// We use it to match a glyph with a character in the text chunk and therefore with the style.
+     pub(crate) byte_idx: ByteIndex,
+ 
+-    // The length of the cluster in bytes.
+-    pub(crate) cluster_len: usize,
+-
+     /// The text from the original string that corresponds to that glyph.
+     pub(crate) text: String,
+ 
+-    /// The glyph offset in font units.
+-    pub(crate) dx: i32,
++    /// The glyph offset in font units (fractional, Oxtrope patch).
++    pub(crate) dx: f32,
+ 
+-    /// The glyph offset in font units.
+-    pub(crate) dy: i32,
++    /// The glyph offset in font units (fractional, Oxtrope patch).
++    pub(crate) dy: f32,
+ 
+-    /// The glyph width / X-advance in font units.
+-    pub(crate) width: i32,
++    /// The glyph width / X-advance in font units (fractional, Oxtrope patch).
++    pub(crate) width: f32,
+ 
+     /// Reference to the source font.
+     ///
+@@ -1659,10 +2120,10 @@
+ }
+ 
+ pub(crate) fn chunk_span_at(chunk: &TextChunk, byte_offset: ByteIndex) -> Option<&TextSpan> {
+-    chunk
+-        .spans
+-        .iter()
+-        .find(|&span| span_contains(span, byte_offset))
++    // Oxtrope patch: a binary search, the spans follow one another.
++    let after = chunk.spans.partition_point(|s| s.end <= byte_offset.value());
++    let span = chunk.spans.get(after)?;
++    span_contains(span, byte_offset).then_some(span)
+ }
+ 
+ pub(crate) fn span_contains(span: &TextSpan, byte_offset: ByteIndex) -> bool {
+@@ -1813,13 +2274,6 @@
+ 
+     pub(crate) fn value(&self) -> usize {
+         self.0
+-    }
+-
+-    /// Converts byte position into a code point position.
+-    pub(crate) fn code_point_at(&self, text: &str) -> usize {
+-        text.char_indices()
+-            .take_while(|(i, _)| *i != self.0)
+-            .count()
+     }
+ 
+     /// Converts byte position into a character.
+--- a/src/text/mod.rs
++++ b/src/text/mod.rs
+@@ -17,6 +17,9 @@
+ #[cfg(feature = "fontdb")]
+ pub use self::fontdb::FontdbResolver;
+ 
++/// Oxtrope: a colour glyph as the text flattening draws it.
++pub use self::cache::{ColorGlyph, ColorGlyphKind, color_glyph};
++
+ /// The ID of a glyph within a font
+ #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+ pub struct GlyphId(pub u32);
+--- a/src/tree/geom.rs
++++ b/src/tree/geom.rs
+@@ -149,6 +149,14 @@
+         }
+     }
+ 
++    /// Oxtrope: whether `r`, `room` larger on each side, lies in the box.
++    pub fn contains(&self, r: Rect, room: f32) -> bool {
++        self.left <= r.left() - room
++            && self.top <= r.top() - room
++            && self.right >= r.right() + room
++            && self.bottom >= r.bottom() + room
++    }
++
+     /// Converts a bounding box into [`Rect`].
+     pub fn to_rect(&self) -> Option<Rect> {
+         if !self.is_default() {
+--- a/src/tree/mod.rs
++++ b/src/tree/mod.rs
+@@ -209,6 +209,20 @@
+     }
+ }
+ 
++/// Oxtrope: the `mix-blend-mode` names of the private Porter-Duff modes, written only into the
++/// documents usvg makes for COLR glyphs and parsed only from them.
++pub(crate) const COLR_SOURCE_ATOP: &str = "-oxtrope-source-atop";
++pub(crate) const COLR_DESTINATION_OVER: &str = "-oxtrope-destination-over";
++pub(crate) const COLR_DESTINATION_OUT: &str = "-oxtrope-destination-out";
++pub(crate) const COLR_XOR: &str = "-oxtrope-xor";
++pub(crate) const COLR_DESTINATION: &str = "-oxtrope-destination";
++
++std::thread_local! {
++    /// Oxtrope: set while usvg parses a document it wrote for a COLR glyph, the only documents
++    /// whose private blend mode names are read.
++    pub(crate) static COLR_DOCUMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
+ /// A blending mode property.
+ ///
+ /// `mix-blend-mode` attribute in the SVG.
+@@ -232,6 +246,18 @@
+     Color,
+     Luminosity,
+     PlusLighter,
++    /// Oxtrope: the Porter-Duff `source-atop` of a COLRv1 composite (`src_atop`), private to the
++    /// documents usvg writes for COLR glyphs.
++    SourceAtop,
++    /// Oxtrope: Porter-Duff `destination-over` (COLRv1 `dest_over`), COLR documents only.
++    DestinationOver,
++    /// Oxtrope: Porter-Duff `destination-out` (COLRv1 `dest_out`), COLR documents only.
++    DestinationOut,
++    /// Oxtrope: Porter-Duff `xor` (COLRv1 `xor`), COLR documents only.
++    Xor,
++    /// Oxtrope: Porter-Duff `destination` (COLRv1 `dest`: the source is not drawn), COLR
++    /// documents only.
++    Destination,
+ }
+ 
+ impl Default for BlendMode {
+@@ -260,6 +286,11 @@
+             BlendMode::Color => "color",
+             BlendMode::Luminosity => "luminosity",
+             BlendMode::PlusLighter => "plus-lighter",
++            BlendMode::SourceAtop => COLR_SOURCE_ATOP,
++            BlendMode::DestinationOver => COLR_DESTINATION_OVER,
++            BlendMode::DestinationOut => COLR_DESTINATION_OUT,
++            BlendMode::Xor => COLR_XOR,
++            BlendMode::Destination => COLR_DESTINATION,
+         };
+         write!(f, "{blend_mode}")
+     }
+@@ -434,6 +465,57 @@
+     }
+ }
+ 
++/// A conic gradient: Oxtrope's own paint server, the native 2D backend's `Rect` conic fill and a
++/// COLRv1 sweep paint (`text/colr.rs`); SVG has none.
++///
++/// `conicGradient` element: angles are degrees from straight up from (`cx`, `cy`) (towards -y in the
++/// gradient's space), growing clockwise (towards +x). Offset 0 lies at `startAngle` (default 0) and 1
++/// at `endAngle` (default 360); one turn from straight up, [0°, 360°), is drawn, and an angle `a`
++/// there takes the offset `(a - startAngle) / (endAngle - startAngle)` (a start above the end runs
++/// the other way), with `spreadMethod` (pad, reflect, repeat; default pad) outside the stops' [0, 1].
++/// Equal angles: pad paints the first stop's color before the angle and the last stop's from it;
++/// reflect and repeat paint nothing. `gradientTransform`, `gradientUnits` (`cx`/`cy` default 50%)
++/// and its own `<stop>` children as for the SVG gradients, no `href`. Drawn by `resvg` with
++/// `tiny-skia`'s sweep gradient.
++#[derive(Debug)]
++pub struct ConicGradient {
++    pub(crate) base: BaseGradient,
++    pub(crate) cx: f32,
++    pub(crate) cy: f32,
++    pub(crate) start_angle: f32,
++    pub(crate) end_angle: f32,
++}
++
++impl ConicGradient {
++    /// `cx` coordinate.
++    pub fn cx(&self) -> f32 {
++        self.cx
++    }
++
++    /// `cy` coordinate.
++    pub fn cy(&self) -> f32 {
++        self.cy
++    }
++
++    /// `startAngle`: the angle of offset 0, degrees clockwise from straight up.
++    pub fn start_angle(&self) -> f32 {
++        self.start_angle
++    }
++
++    /// `endAngle`: the angle of offset 1, degrees clockwise from straight up.
++    pub fn end_angle(&self) -> f32 {
++        self.end_angle
++    }
++}
++
++impl std::ops::Deref for ConicGradient {
++    type Target = BaseGradient;
++
++    fn deref(&self) -> &Self::Target {
++        &self.base
++    }
++}
++
+ /// An alias to `NormalizedF32`.
+ pub type StopOffset = NormalizedF32;
+ 
+@@ -790,6 +872,8 @@
+     Color(Color),
+     LinearGradient(Arc<LinearGradient>),
+     RadialGradient(Arc<RadialGradient>),
++    /// Oxtrope: [`ConicGradient`].
++    ConicGradient(Arc<ConicGradient>),
+     Pattern(Arc<Pattern>),
+ }
+ 
+@@ -800,6 +884,7 @@
+             (Self::Color(lc), Self::Color(rc)) => lc == rc,
+             (Self::LinearGradient(lg1), Self::LinearGradient(lg2)) => Arc::ptr_eq(lg1, lg2),
+             (Self::RadialGradient(rg1), Self::RadialGradient(rg2)) => Arc::ptr_eq(rg1, rg2),
++            (Self::ConicGradient(cg1), Self::ConicGradient(cg2)) => Arc::ptr_eq(cg1, cg2),
+             (Self::Pattern(p1), Self::Pattern(p2)) => Arc::ptr_eq(p1, p2),
+             _ => false,
+         }
+@@ -1517,6 +1602,21 @@
+         self.data.as_ref().clone().transform(self.abs_transform)
+     }
+ 
++    /// Oxtrope: whether the stroked path lies in `bbox` whatever its joins and caps: its control
++    /// points do with room for its longest join. A `miter-clip` join has no such bound.
++    fn stroke_within(&self, bbox: &BBox) -> bool {
++        let Some(stroke) = &self.stroke else {
++            return false;
++        };
++        if stroke.linejoin == LineJoin::MiterClip {
++            return false;
++        }
++        let longest = stroke.miterlimit.get().max(std::f32::consts::SQRT_2);
++        // A little more for the curves an outline is approximated with.
++        let reach = stroke.width.get() * 0.5 * longest * 1.05 + 0.01;
++        bbox.contains(self.data.bounds(), reach)
++    }
++
+     fn calculate_stroke_bbox(stroke: Option<&Stroke>, path: &tiny_skia_path::Path) -> Option<Rect> {
+         let mut stroke = stroke?.to_tiny_skia();
+         // According to the spec, dash should not be accounted during bbox calculation.
+@@ -1669,9 +1769,11 @@
+ #[derive(Clone, Debug)]
+ pub struct Tree {
+     pub(crate) size: Size,
++    pub(crate) drawn: crate::Drawn,
+     pub(crate) root: Group,
+     pub(crate) linear_gradients: Vec<Arc<LinearGradient>>,
+     pub(crate) radial_gradients: Vec<Arc<RadialGradient>>,
++    pub(crate) conic_gradients: Vec<Arc<ConicGradient>>,
+     pub(crate) patterns: Vec<Arc<Pattern>>,
+     pub(crate) clip_paths: Vec<Arc<ClipPath>>,
+     pub(crate) masks: Vec<Arc<Mask>>,
+@@ -1695,6 +1797,11 @@
+         self.size
+     }
+ 
++    /// Oxtrope: what the document draws, its references followed.
++    pub fn drawn(&self) -> crate::Drawn {
++        self.drawn
++    }
++
+     /// The root element of the SVG tree.
+     pub fn root(&self) -> &Group {
+         &self.root
+@@ -1720,6 +1827,7 @@
+     pub fn has_defs_nodes(&self) -> bool {
+         !self.linear_gradients().is_empty()
+             || !self.radial_gradients().is_empty()
++            || !self.conic_gradients().is_empty()
+             || !self.patterns().is_empty()
+             || !self.filters().is_empty()
+             || !self.clip_paths().is_empty()
+@@ -1736,6 +1844,11 @@
+         &self.radial_gradients
+     }
+ 
++    /// Returns a list of all unique [`ConicGradient`]s in the tree.
++    pub fn conic_gradients(&self) -> &[Arc<ConicGradient>] {
++        &self.conic_gradients
++    }
++
+     /// Returns a list of all unique [`Pattern`]s in the tree.
+     pub fn patterns(&self) -> &[Arc<Pattern>] {
+         &self.patterns
+@@ -1764,6 +1877,12 @@
+         self.fonts.get(&key)
+     }
+ 
++    /// Returns the keys of the fonts that glyphs in this tree refer to.
++    #[cfg(feature = "text")]
++    pub fn font_keys(&self) -> impl Iterator<Item = crate::FontKey> + '_ {
++        self.fonts.keys().copied()
++    }
++
+     pub(crate) fn collect_paint_servers(&mut self) {
+         loop_over_paint_servers(&self.root, &mut |paint| match paint {
+             Paint::Color(_) => {}
+@@ -1785,6 +1904,15 @@
+                     self.radial_gradients.push(rg.clone());
+                 }
+             }
++            Paint::ConicGradient(cg) => {
++                if !self
++                    .conic_gradients
++                    .iter()
++                    .any(|other| Arc::ptr_eq(cg, other))
++                {
++                    self.conic_gradients.push(cg.clone());
++                }
++            }
+             Paint::Pattern(patt) => {
+                 if !self.patterns.iter().any(|other| Arc::ptr_eq(patt, other)) {
+                     self.patterns.push(patt.clone());
+@@ -1939,14 +2067,24 @@
+     fn calculate_layer_bounding_box(&self) -> Option<NonZeroRect> {
+         // Filter bbox has a higher priority than layers bbox.
+         self.filters_bounding_box().or_else(|| {
+-            let layer_bbox = self.union_of_children(|child| match child {
+-                Node::Group(group) => group
+-                    .layer_bounding_box()
+-                    .and_then(|r| r.transform(group.transform))
+-                    .map(|r| r.to_rect()),
+-                // Not a group - no need to transform.
+-                _ => child.stroke_bounding_box(),
+-            })?;
++            let mut layer_bbox = BBox::default();
++            for child in &self.children {
++                let child_bbox = match child {
++                    Node::Group(group) => group
++                        .layer_bounding_box()
++                        .and_then(|r| r.transform(group.transform))
++                        .map(|r| r.to_rect()),
++                    // Oxtrope: outlining a stroke is the cost here, so not for one that cannot
++                    // reach out of the box so far.
++                    Node::Path(path) if path.stroke_within(&layer_bbox) => None,
++                    // Not a group - no need to transform.
++                    _ => child.stroke_bounding_box(),
++                };
++                if let Some(child_bbox) = child_bbox {
++                    layer_bbox = layer_bbox.expand(child_bbox);
++                }
++            }
++            let layer_bbox = layer_bbox.to_rect()?;
+             // Nothing outside the clip path is visible. Filtered groups use their filter
+             // region instead, because filters are applied before clipping.
+             // The clip's stroke bounding box is used because, unlike the object one,
+--- a/src/tree/text.rs
++++ b/src/tree/text.rs
+@@ -534,9 +534,34 @@
+     pub(crate) spans: Vec<TextSpan>,
+     pub(crate) text_flow: TextFlow,
+     pub(crate) text: String,
++    /// Oxtrope patch: a right-to-left bidi paragraph level, from the `direction` of the
++    /// chunk's `<text>` element.
++    pub(crate) rtl: bool,
+ }
+ 
+ impl TextChunk {
++    /// The chunk's bidi paragraph level (Oxtrope patch): right-to-left for `direction="rtl"` on
++    /// its `<text>` element, left-to-right otherwise.
++    #[cfg(feature = "text")]
++    pub(crate) fn level(&self) -> Option<unicode_bidi::Level> {
++        Some(if self.rtl {
++            unicode_bidi::Level::rtl()
++        } else {
++            unicode_bidi::Level::ltr()
++        })
++    }
++
++    /// The chunk's anchor as a physical side (Oxtrope patch, SVG 2 `text-anchor`): `start` and
++    /// `end` swap in a right-to-left chunk, whose start is its right side.
++    #[cfg(feature = "text")]
++    pub(crate) fn physical_anchor(&self) -> TextAnchor {
++        match (self.anchor, self.rtl) {
++            (TextAnchor::Start, true) => TextAnchor::End,
++            (TextAnchor::End, true) => TextAnchor::Start,
++            (a, _) => a,
++        }
++    }
++
+     /// An absolute X axis offset.
+     pub fn x(&self) -> Option<f32> {
+         self.x
+--- a/src/writer.rs
++++ b/src/writer.rs
+@@ -444,6 +444,21 @@
+         xml.end_element();
+     }
+ 
++    for cg in tree.conic_gradients() {
++        xml.start_svg_element(EId::ConicGradient);
++        xml.write_id_attribute(cg.id(), opt);
++        xml.write_svg_attribute(AId::Cx, &cg.cx);
++        xml.write_svg_attribute(AId::Cy, &cg.cy);
++        if cg.start_angle != 0.0 {
++            xml.write_svg_attribute(AId::StartAngle, &cg.start_angle);
++        }
++        if cg.end_angle != 360.0 {
++            xml.write_svg_attribute(AId::EndAngle, &cg.end_angle);
++        }
++        write_base_grad(&cg.base, opt, xml);
++        xml.end_element();
++    }
++
+     for pattern in tree.patterns() {
+         xml.start_svg_element(EId::Pattern);
+         xml.write_id_attribute(pattern.id(), opt);
+@@ -1286,6 +1301,9 @@
+         }
+         Paint::RadialGradient(rg) => {
+             xml.write_func_iri(aid, rg.id(), opt);
++        }
++        Paint::ConicGradient(cg) => {
++            xml.write_func_iri(aid, cg.id(), opt);
+         }
+         Paint::Pattern(patt) => {
+             xml.write_func_iri(aid, patt.id(), opt);

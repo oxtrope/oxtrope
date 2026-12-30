@@ -1,0 +1,3 @@
+# The minimum macOS for Rust and for what `cc` compiles.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "14.0"

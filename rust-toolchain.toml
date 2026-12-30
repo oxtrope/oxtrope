@@ -1,0 +1,9 @@
+# Pinned stable toolchain. The pinned nightly for sanitizers and miri: nightly-2026-12-15 with the
+# components miri and rust-src
+#   rustup toolchain install nightly-2026-12-15 --profile minimal --component miri,rust-src
+#   cargo +nightly-2026-12-15 miri test -p oxtrope-gpu
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+targets = ["aarch64-apple-darwin"]
+profile = "minimal"

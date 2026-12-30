@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "publicDir": "public",
+  "overlays": [{ "prefix": "orient", "dir": "../../../../../crates/oxtrope-assets/testdata/orient" }]
+}

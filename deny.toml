@@ -1,0 +1,43 @@
+# Supply chain and licenses.
+
+[graph]
+targets = ["aarch64-apple-darwin"]
+
+[licenses]
+# MIT/Apache-2.0/BSD/ISC/Zlib only; no MPL-2.0, no GPL/AGPL in linked dependencies.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+]
+confidence-threshold = 0.9
+unused-allowed-license = "allow"
+
+# `unicode-ident` (Unicode-3.0, permissive) is a proc-macro dependency of `syn` (via `napi-derive`):
+# it runs at compile time and is not linked into the addon. `yoke` and `zerofrom` (Unicode-3.0,
+# permissive, notice only) are linked through `harfrust`/`read-fonts`, the text shaping of `usvg`;
+# their derive crates run at compile time.
+exceptions = [
+    { crate = "unicode-ident", allow = ["Unicode-3.0"] },
+    { crate = "yoke", allow = ["Unicode-3.0"] },
+    { crate = "yoke-derive", allow = ["Unicode-3.0"] },
+    { crate = "zerofrom", allow = ["Unicode-3.0"] },
+    { crate = "zerofrom-derive", allow = ["Unicode-3.0"] },
+]
+
+[licenses.private]
+# Workspace crates are `publish = false`; their license is the repository's LICENSE.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Workspace path dependencies are not published.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

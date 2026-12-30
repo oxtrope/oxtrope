@@ -1,0 +1,43 @@
+[package]
+name = "oxtrope-gpu"
+description = "Oxtrope GPU stages: the slot state machine, ANGLE Metal and the WebGL2 binding core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+oxtrope-core.workspace = true
+# `SlotReleased` arrives over a channel; the slot wait is a `select!` with `Shutdown`.
+crossbeam-channel = "0.5.15"
+# SHA-256: each dylib is checked against vendor/angle/BUILD.json before it is loaded, and the
+# platform hash names the shader cache directory.
+sha2 = "0.11.3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The ANGLE dylibs are opened from the addon's directory.
+libloading = "0.9.1"
+libc = "0.2.191"
+objc2 = { version = "0.6.5", features = ["exception"] }
+# The `gpu_wait_ms` watchdog's `notifyListener:atValue:block:` on its own dispatch queue.
+block2 = "0.6"
+dispatch2 = { version = "0.3.1", default-features = false, features = ["std", "objc2"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "block2", "dispatch2", "MTLAllocation", "MTLDevice", "MTLEvent", "MTLResource", "MTLTexture"] }
+
+[build-dependencies]
+serde_json = "1.0.157"
+
+[dev-dependencies]
+oxtrope-core = { workspace = true, features = ["test-mocks"] }
+# Random begin/end/destroy/seek sequences on the slot FSM.
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# The probe of tests/target_simplification.rs renders into an IOSurface-backed MTLTexture through an
+# EGLImage and reads the IOSurface back.
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFDictionary", "CFNumber", "CFString"] }
+objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "libc", "objc2-core-foundation", "IOSurfaceRef", "IOSurfaceTypes"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "objc2-io-surface", "MTLAllocation", "MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture", "MTLTypes"] }
+
+[lints]
+workspace = true

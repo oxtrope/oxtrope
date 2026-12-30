@@ -1,0 +1,96 @@
+[package]
+name = "oxtrope-compositor"
+description = "Oxtrope compositor: the Metal kernel that composites the layers of a frame"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# Fault probes of the clip decoder (`macos::video::probe`) for the engine's pipeline tests, and the
+# CIEDE2000 of the colour round trips (`delta_e`); never in a release build.
+test-probes = []
+
+[dependencies]
+oxtrope-core.workspace = true
+# The clip decoder thread's channels (`select!` with `Shutdown`).
+crossbeam-channel = "0.5.15"
+# Raster pages from anonymous maps (page-aligned, zeroed by the kernel).
+memmap2 = "0.9.12"
+fontdb = { version = "0.24.0", default-features = false, features = ["fs", "memmap"] }
+# `<image href>` pixels reach `resvg` as PNG bytes, the only raw form `usvg::ImageKind` has.
+png = "0.18.1"
+# One raster drawn on the threads of the caller's pool.
+rayon = "1.12.0"
+# `resvg` rasterizes SVG layers; `raster-images` draws the `<image>` pixels.
+resvg = { version = "0.51.0", default-features = false, features = ["text", "raster-images"] }
+# The element check before `usvg` (which drops elements it does not support).
+roxmltree = "0.21.1"
+# `FinishReport.fonts`: the SHA-256 of each resolved font file, in its version.
+sha2 = "0.11.3"
+skrifa = { version = "0.50.0", default-features = false, features = ["std"] }
+# The root `viewBox` and `width`/`height` lengths, parsed as `usvg` parses them.
+svgtypes = "0.16.2"
+# The raster cache key `xxh3_64(svg_bytes, w, h)`, and `xxh3_128` of each part a raster draws.
+twox-hash = { version = "2.1.5", default-features = false, features = ["std", "xxhash3_64", "xxhash3_128"] }
+# The bidi levels of a line of runs, as the patched `usvg` resolves them.
+unicode-bidi = "0.3.18"
+usvg = { version = "0.51.0", default-features = false, features = ["text"] }
+# WOFF (zlib per table) and WOFF2 (Brotli, table transforms) decoded at `register_font`.
+wuff = { version = "0.2.9", default-features = false, features = ["brotli", "z"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6.5", features = ["exception"] }
+block2 = "0.6"
+# The clip decoder (`AVAssetReader` + `AVAssetReaderTrackOutput`).
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-core-foundation", "objc2-core-media", "AVAsset", "AVAssetReader", "AVAssetReaderOutput", "AVAssetTrack", "AVMediaFormat"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes", "CFData", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-video", "CMBase", "CMFormatDescription", "CMSampleBuffer", "CMTime", "CMTimeRange"] }
+# The output pool (`CVPixelBufferPool`) and the target textures (`CVMetalTextureCache`).
+objc2-core-video = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "objc2",
+    "objc2-metal",
+    "CVBase",
+    "CVBuffer",
+    "CVImageBuffer",
+    "CVMetalTexture",
+    "CVMetalTextureCache",
+    "CVPixelBuffer",
+    "CVPixelBufferIOSurface",
+    "CVPixelBufferPool",
+    "CVReturn",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSString", "NSURL"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "MTLAllocation",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
+    "MTLDataType",
+    "MTLDevice",
+    "MTLEvent",
+    "MTLFunctionConstantValues",
+    "MTLLibrary",
+    "MTLPixelFormat",
+    "MTLResource",
+    "MTLTexture",
+    "MTLTypes",
+] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# `GpuFrameHandle`s over mock slots for the input checks (`test-mocks`).
+oxtrope-core = { workspace = true, features = ["test-mocks"] }
+serde_json = "1.0.157"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# The stage tests write a slot's `IOSurface` from the CPU in GL row order.
+objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "libc", "objc2-core-foundation", "IOSurfaceRef", "IOSurfaceTypes"] }

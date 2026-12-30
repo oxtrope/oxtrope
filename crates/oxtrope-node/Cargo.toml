@@ -1,0 +1,31 @@
+[package]
+name = "oxtrope-node"
+description = "Oxtrope N-API binding: the only crate with #[napi]"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# Test builds only, never released (`build-native.mjs` builds without it):
+# `RenderSession.test_panic()` panics inside a session call, for the addon-level `.cause` test.
+test-panic = []
+
+[dependencies]
+oxtrope-assets.workspace = true
+oxtrope-core.workspace = true
+oxtrope-engine.workspace = true
+oxtrope-gpu = { path = "../oxtrope-gpu" }
+napi = { version = "3.17.0", default-features = false, features = ["napi9"] }
+napi-derive = "3.8.0"
+
+[build-dependencies]
+napi-build = "2.7.0"
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+
+[lints]
+workspace = true

@@ -1,0 +1,37 @@
+[package]
+name = "oxtrope-encode"
+description = "Oxtrope sinks: VideoToolbox and x264 MP4 with --audio, PNG images with the {frame} pattern, raw RGBA on stdout, and their temporary files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# Fault probes of the VideoToolbox sink (`macos::probe`) for the engine's pipeline tests; never in a release build.
+test-probes = []
+
+[dependencies]
+oxtrope-core.workspace = true
+# `Compression::Fast` is the `fdeflate` encoder inside `png`.
+png = "0.18.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The VideoToolbox sink and its `--audio` mux (the `objc2` family of bindings); `exception` for the `NSException`s of
+# `AVAssetWriter`.
+block2 = "0.6"
+crossbeam-channel = "0.5.15"
+# `poll(POLLOUT)` on a non-blocking `stdout` (`--raw-rgba`).
+libc = "0.2.191"
+objc2 = { version = "0.6.5", features = ["exception"] }
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-core-media", "AVAsset", "AVAssetReader", "AVAssetReaderOutput", "AVAssetTrack", "AVAssetWriter", "AVAssetWriterInput", "AVAudioMix", "AVComposition", "AVCompositionTrack", "AVMediaFormat"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-audio-types", "CMBase", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "CMTimeRange"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSObject", "NSString", "NSURL", "NSValue"] }
+objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-media", "objc2-core-video", "VTCompressionProperties", "VTCompressionSession", "VTErrors", "VTSession"] }
+
+[dev-dependencies]
+oxtrope-core = { workspace = true, features = ["test-mocks"] }
+
+[lints]
+workspace = true

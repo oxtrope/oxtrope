@@ -1,0 +1,38 @@
+# Rust
+/target/
+
+# Node / TypeScript
+node_modules/
+dist/
+*.tsbuildinfo
+*.node
+# The oxtrope-diff and oxtrope-replay binaries of a build (packages/runtime/scripts/build-native.mjs); they
+# ship only in the platform package
+/packages/runtime/native/oxtrope-diff
+/packages/runtime/native/oxtrope-replay
+# The ANGLE dylibs copied beside the addon by the same script
+/packages/runtime/native/*.dylib
+
+# ANGLE binaries: built by scripts/webgl/build-angle.sh, never in history; its record vendor/angle/BUILD.json is
+# tracked
+/vendor/angle/aarch64-apple-darwin/
+
+# Release tarballs: local, never in history
+/releases/
+
+# Engine temp files and render output
+.oxtrope-tmp/
+*.tmp.*
+/out/
+
+# Rendered video never enters this repo
+*.mp4
+*.mov
+
+# Local environment
+.env
+.env.*
+.DS_Store
+/logs/
+
+.tmp.md

@@ -1,0 +1,14 @@
+{
+  // core/ without DOM and the addon: type-checks src/core alone with the ES lib only and no ambient types, so a DOM
+  // global (`document`, `window`) or a Node one (`process`, `Buffer`) does not compile.
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "composite": false,
+    "declaration": false,
+    "sourceMap": false,
+    "lib": ["es2024"],
+    "types": []
+  },
+  "include": ["src/core"]
+}

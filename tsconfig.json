@@ -1,0 +1,14 @@
+{
+  // Type-checks the files outside the package builds: tests, build scripts, configs.
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "composite": false,
+    "declaration": false,
+    "allowJs": true,
+    "checkJs": true
+  },
+  "include": ["eslint.config.mjs", "packages/*/test/**/*.ts", "packages/*/scripts/*.mjs", "scripts/**/*.mjs", "scripts/**/*.ts"],
+  // Engine test scenes are written like a project's code (Bundler resolution) and have their own tsconfig.
+  "exclude": ["packages/*/test/scenes/**"]
+}

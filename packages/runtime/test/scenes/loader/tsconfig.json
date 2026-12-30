@@ -1,0 +1,24 @@
+{
+  // An engine test scene for the loader:
+  // Bundler resolution (imports without extensions), JSX react-jsx, JSON and font imports, `#engine`.
+  "compilerOptions": {
+    "target": "es2024",
+    "lib": ["es2024"],
+    "module": "preserve",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "customConditions": ["oxtrope", "oxtrope-source"],
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "types": ["node"],
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "paths": { "@scene/*": ["./lib/*"] }
+  },
+  // `dual.tsx` by name: wildcard expansion keeps only `dual.ts` of two files with the same base name.
+  "files": ["dual.tsx"],
+  "include": ["."]
+}

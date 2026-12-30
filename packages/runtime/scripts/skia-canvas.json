@@ -1,0 +1,7 @@
+{
+  "version": "4.0.2",
+  "file": "skia-canvas.darwin-arm64.node",
+  "url": "https://github.com/samizdatco/skia-canvas/releases/download/v4.0.2/darwin-arm64.gz",
+  "gzSha256": "5ca997a6a3a3d5ccf289e0cfd507d366ec208b96ea49aaa9740185882531734f",
+  "sha256": "7109cda9aa139e85bf750402ab3c68777f2076e6ec8e27f43fec6ce31c514845"
+}

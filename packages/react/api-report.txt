@@ -1,0 +1,656 @@
+The public API, without descriptions. Made by `npm run api-report`; do not edit.
+
+==== @oxtrope/react ====
+
+function AtFrame(props: AtFrameProps): ReactNode;
+
+interface AtFrameProps {
+  readonly children?: ReactNode;
+  readonly frame: number;
+}
+
+interface AudioTrack {
+  readonly at?: number;
+  readonly src: string;
+  readonly trim?: readonly [number, number | undefined];
+  readonly volume?: number | readonly (readonly [number, number])[];
+}
+
+type Blend = "color" | "color-burn" | "color-dodge" | "darken" | "difference" | "exclusion" | "hard-light" | "hue" | "lighten" | "luminosity" | "multiply" | "normal" | "overlay" | "saturation" | "screen" | "soft-light";
+
+interface CanvasSource {
+  getContext(kind: "2d"): null | {
+    getImageData(x: number, y: number, w: number, h: number): {
+      readonly data: ArrayLike<number>;
+    };
+  };
+  readonly height: number;
+  readonly width: number;
+}
+
+interface CompositionSpec<P extends object = object> {
+  audio?: (props: P) => readonly AudioTrack[];
+  readonly component: (props: P) => Promise<ReactNode> | ReactNode;
+  readonly defaultProps?: P;
+  readonly durationInFrames: number;
+  readonly fps: number;
+  readonly height: number;
+  readonly id: string;
+  metadata?: (props: P) => Partial<VideoConfig> | PromiseLike<Partial<VideoConfig>>;
+  readonly propsSchema?: PropsSchema<P>;
+  readonly width: number;
+}
+
+interface ConicGradient {
+  readonly angle: number;
+  readonly center: readonly [number, number];
+  readonly stops: readonly GradientStop[];
+}
+
+interface Cutout {
+  readonly h: number;
+  readonly w: number;
+  readonly x: number;
+  readonly y: number;
+}
+
+type EvictionLevel = "hard" | "shot" | "soft";
+
+interface FontSpec {
+  readonly family?: string;
+  readonly letterSpacing?: number;
+  readonly lineHeight?: number;
+  readonly size?: number;
+  readonly style?: "italic" | "normal";
+  readonly variations?: Readonly<Record<string, number>>;
+  readonly weight?: number;
+}
+
+function From(props: FromProps): ReactNode;
+
+interface FromProps {
+  readonly children?: ReactNode;
+  readonly durationInFrames?: number;
+  readonly frame: number;
+}
+
+interface Grade {
+  readonly contrast?: number;
+  readonly lift?: number;
+  readonly liftColor?: string;
+  readonly saturate?: number;
+  readonly vignette?: number;
+}
+
+type Gradient = ConicGradient | LinearGradient | RadialGradient;
+
+interface GradientStop {
+  readonly color: string;
+  readonly offset: number;
+}
+
+function Group(props: GroupProps): ReactNode;
+
+type GroupFilter = {
+  readonly blur: number;
+} | {
+  readonly colorMatrix: readonly number[];
+} | {
+  readonly dropShadow: {
+    readonly blur?: number;
+    readonly color?: string;
+    readonly x?: number;
+    readonly y?: number;
+  };
+};
+
+interface GroupProps {
+  readonly backdropBlur?: number;
+  readonly blend?: Blend;
+  readonly children?: ReactNode;
+  readonly clip?: boolean | {
+    readonly radius?: number;
+  };
+  readonly filter?: readonly GroupFilter[];
+  readonly h?: number;
+  readonly layer?: boolean;
+  readonly opacity?: number;
+  readonly transform?: Transform;
+  readonly w?: number;
+  readonly x?: number;
+  readonly y?: number;
+}
+
+interface Line {
+  readonly text: string;
+  readonly width: number;
+}
+
+interface LinearGradient {
+  readonly from?: readonly [number, number];
+  readonly stops: readonly GradientStop[];
+  readonly to?: readonly [number, number];
+}
+
+function Mask(props: MaskProps): ReactNode;
+
+interface MaskProps {
+  readonly children?: ReactNode;
+  readonly mode?: "alpha" | "luma";
+  readonly op?: "destination-out" | "source-in";
+}
+
+type OutputData = ArrayBuffer | ArrayBufferView | BlobData | string;
+
+interface PanelTransform {
+  readonly blend?: Blend;
+  readonly isolated?: false;
+  readonly opacity: number;
+  readonly scale: number;
+  readonly x: number;
+  readonly y: number;
+}
+
+interface PropsIssue {
+  readonly message: string;
+  readonly path?: readonly (PropertyKey | {
+    readonly key: PropertyKey;
+  })[];
+}
+
+type PropsResult<P> = {
+  readonly issues: readonly PropsIssue[];
+} | {
+  readonly issues?: undefined;
+  readonly value: P;
+};
+
+interface PropsSchema<P = unknown> {
+  readonly "~standard": {
+    readonly validate: (value: unknown) => PromiseLike<PropsResult<P>> | PropsResult<P>;
+    readonly vendor: string;
+    readonly version: 1;
+  };
+}
+
+interface RadialGradient {
+  readonly center: readonly [number, number];
+  readonly radius: number;
+  readonly stops: readonly GradientStop[];
+}
+
+function Ready(props: ReadyProps): ReactNode;
+
+interface ReadyProps {
+  readonly children?: ReactNode;
+}
+
+function Rect(props: RectProps): ReactNode;
+
+interface RectProps {
+  readonly blend?: Blend;
+  readonly fill?: Gradient | string;
+  readonly layer?: boolean;
+  readonly radius?: number;
+  readonly stroke?: string;
+  readonly strokeWidth?: number;
+}
+
+interface RegisterFontOptions {
+  readonly weight?: string;
+}
+
+interface RenderEnv {
+  readonly dpr: 1 | 2;
+  readonly flags: ReadonlySet<string>;
+  readonly mode: "inspect" | "preview" | "render";
+  readonly subFrames: boolean;
+}
+
+function Shot(props: ShotProps): ReactNode;
+
+interface ShotEvictorContext {
+  readonly remaining: null | readonly number[];
+}
+
+interface ShotProps {
+  readonly children?: ReactNode;
+  readonly opacity?: number;
+  readonly transform?: ShotTransform;
+}
+
+interface ShotTransform {
+  readonly scale?: number;
+  readonly x?: number;
+  readonly y?: number;
+}
+
+interface SourceTransform {
+  readonly rotate?: number;
+  readonly scale?: number | {
+    readonly x?: number;
+    readonly y?: number;
+  };
+  readonly translate?: {
+    readonly x?: number;
+    readonly y?: number;
+  };
+}
+
+function Sprite(props: SpriteProps): ReactNode;
+
+interface SpriteProps {
+  readonly blend?: Blend;
+  readonly fit?: "contain" | "cover" | "fill";
+  readonly mask?: CanvasSource | string;
+  readonly nearest?: boolean;
+  readonly repeat?: boolean;
+  readonly src: CanvasSource | string;
+  readonly srcTransform?: SourceTransform;
+  readonly tint?: number | string;
+  readonly uv?: Cutout;
+}
+
+function Stage(props: StageProps): ReactNode;
+
+interface StageBuffer {
+  readonly height: number;
+  readonly width: number;
+}
+
+interface StageProps {
+  readonly blend?: Blend;
+  readonly camera?: CameraProps;
+  readonly children?: ReactNode;
+  readonly dpr?: 1 | 2;
+  readonly grade?: Grade;
+  readonly height: number;
+  readonly propsOnly?: boolean;
+  readonly shadows?: "basic" | "percentage" | "soft" | "variance" | Partial<WebGLShadowMap> | boolean;
+  readonly toneMapping?: "aces" | "none";
+  readonly width: number;
+}
+
+interface Store {
+  get(key: string): Promise<ArrayBuffer | null>;
+  put(key: string, parts: Uint8Array<ArrayBufferLike> | readonly ArrayBufferView<ArrayBufferLike>[]): Promise<void>;
+  release(buf: ArrayBuffer): void;
+  readonly version: string;
+}
+
+interface SubFrameSampling {
+  readonly samples: number;
+  readonly shutter: number;
+}
+
+function Svg(props: SvgProps): ReactNode;
+
+interface SvgProps {
+  readonly blend?: Blend;
+  readonly children?: ReactNode;
+  readonly layer?: boolean;
+  readonly preserveAspectRatio?: string;
+  readonly viewBox?: string;
+}
+
+function Text(props: TextProps): ReactNode;
+
+interface TextCluster {
+  readonly end: number;
+  readonly glyphs: readonly TextGlyph[];
+  readonly line: number;
+  readonly rtl: boolean;
+  readonly run: number;
+  readonly start: number;
+  readonly width: number;
+  readonly x: number;
+  readonly y: number;
+}
+
+interface TextGlyph {
+  readonly id: number;
+  readonly x: number;
+  readonly y: number;
+}
+
+interface TextLine {
+  readonly baseline: number;
+  readonly end: number;
+  readonly height: number;
+  readonly start: number;
+  readonly top: number;
+  readonly width: number;
+  readonly x: number;
+}
+
+interface TextProps {
+  readonly align?: "center" | "left" | "right";
+  readonly blend?: Blend;
+  readonly color?: string;
+  readonly font?: FontSpec;
+  readonly layer?: boolean;
+  readonly shadow?: {
+    readonly blur: number;
+    readonly color: string;
+  };
+  readonly text: readonly TextRun[] | string;
+  readonly wrap?: "none" | number;
+}
+
+interface TextQuery {
+  readonly clusters: readonly TextCluster[];
+  readonly lines: readonly TextLine[];
+}
+
+interface TextRun {
+  readonly color?: string;
+  readonly font?: FontSpec;
+  readonly text: string;
+}
+
+interface Transform {
+  readonly matrix?: readonly number[];
+  readonly origin?: {
+    readonly x: number;
+    readonly y: number;
+  };
+  readonly rotate?: number;
+  readonly scale?: number | {
+    readonly x?: number;
+    readonly y?: number;
+  };
+  readonly skewX?: number;
+  readonly translate?: {
+    readonly x?: number;
+    readonly y?: number;
+  };
+}
+
+function Video(props: VideoProps): ReactNode;
+
+interface VideoConfig {
+  readonly durationInFrames: number;
+  readonly fps: number;
+  readonly height: number;
+  readonly width: number;
+}
+
+interface VideoProps {
+  readonly blend?: Blend;
+  readonly fit?: "contain" | "cover" | "fill";
+  readonly frame: number;
+  readonly h: number;
+  readonly src: string;
+  readonly w: number;
+}
+
+function breakLines(text: string, width: number, measure: (s: string) => number): Line[];
+
+function emit(tag: string, json: unknown): void;
+
+function grid(spec: {
+  readonly cell: {
+    readonly h: number;
+    readonly w: number;
+  };
+  readonly columns: number;
+  readonly count: number;
+  readonly gap?: number | {
+    readonly x: number;
+    readonly y: number;
+  };
+  readonly labels?: {
+    readonly font?: FontSpec;
+    readonly gap?: number;
+    readonly texts: readonly (string | undefined)[];
+  };
+  readonly x?: number;
+  readonly y?: number;
+}): {
+  readonly cells: readonly {
+    readonly h: number;
+    readonly label?: {
+      readonly h: number;
+      readonly lines: readonly string[];
+      readonly w: number;
+      readonly x: number;
+      readonly y: number;
+    };
+    readonly w: number;
+    readonly x: number;
+    readonly y: number;
+  }[];
+  readonly h: number;
+  readonly w: number;
+};
+
+function measureText(text: string, cssFont: string): number;
+
+function queryText(props: TextProps, boxWidth?: number): TextQuery;
+
+function register(specs: readonly CompositionSpec<object>[]): void;
+
+function registerCacheEvictor(level: "shot", fn: (ctx: ShotEvictorContext) => void): void;
+function registerCacheEvictor(level: EvictionLevel, fn: () => void): void;
+
+function registerFont(family: string, url: string, options?: RegisterFontOptions): Promise<void>;
+
+function renderEnv(): RenderEnv;
+
+function stack(spec: {
+  readonly cells: readonly {
+    readonly h: number;
+    readonly w: number;
+  }[];
+  readonly direction: "column" | "row";
+  readonly gap?: number;
+  readonly labels?: {
+    readonly font?: FontSpec;
+    readonly gap?: number;
+    readonly texts: readonly (string | undefined)[];
+  };
+  readonly x?: number;
+  readonly y?: number;
+}): {
+  readonly cells: readonly {
+    readonly h: number;
+    readonly label?: {
+      readonly h: number;
+      readonly lines: readonly string[];
+      readonly w: number;
+      readonly x: number;
+      readonly y: number;
+    };
+    readonly w: number;
+    readonly x: number;
+    readonly y: number;
+  }[];
+  readonly h: number;
+  readonly w: number;
+};
+
+function staticFile(relPath: string): string;
+
+function store(name: string): Store;
+
+function textPaths(props: TextProps, boxWidth: number, shadowId?: string): {
+  readonly bounds: {
+    readonly height: number;
+    readonly width: number;
+    readonly x: number;
+    readonly y: number;
+  };
+  readonly elements: readonly SvgElement[];
+  readonly glyphs: readonly {
+    readonly d: string;
+    readonly end: number;
+    readonly fill: string;
+    readonly id: number;
+    readonly opacity: number;
+    readonly start: number;
+    readonly x: number;
+    readonly y: number;
+  }[];
+};
+
+function useFrame(): number;
+
+function useRenderEnv(): RenderEnv;
+
+function useStageBuffer(): StageBuffer;
+
+function useSubFrames(sampling: SubFrameSampling, onSample: (i: number, n: number) => void): void;
+
+function useVideo(): VideoConfig;
+
+function writeOutput(relPath: string, data: OutputData): Promise<void>;
+
+==== Types these name, not exported ====
+
+interface BlobData {
+    readonly size: number;
+    readonly type: string;
+    arrayBuffer(): Promise<ArrayBuffer>;
+}
+
+type SvgChild = SvgElement | string;
+
+interface SvgElement {
+    readonly type: string;
+    readonly attributes?: Readonly<Record<string, unknown>>;
+    readonly children?: readonly SvgChild[];
+}
+
+==== oxtrope.config.json ====
+
+interface ConfigFile {
+  readonly fontDirs?: readonly string[];
+  readonly overlays?: readonly ConfigOverlay[];
+  readonly publicDir: string;
+  readonly renderSlots?: number;
+  readonly shaderCacheDir?: string;
+  readonly stores?: readonly ConfigStore[];
+  readonly version: 1;
+}
+
+interface ConfigOverlay {
+  readonly dir: string;
+  readonly prefix: string;
+}
+
+interface ConfigStore {
+  readonly codeDigest: {
+    readonly entry: string;
+  };
+  readonly dir: string;
+  readonly maxBytes: number;
+  readonly name: string;
+}
+
+==== The commands ====
+
+--help
+--inspect[=<port>]
+
+oxtrope --version [flags]
+  --json
+
+oxtrope compositions <entry> [flags]
+  --json
+  --log=error|info|verbose
+  --public-dir=<dir>
+  --public-override=<rel>=<abs> (repeatable)
+  --ready-timeout=<s>
+
+oxtrope diff <a.png> <b.png> --json [flags]
+  --diff-out=<d.png>
+  --json (required)
+
+oxtrope render <entry> <id> <out.mp4> [flags]
+  --audio=<file>[@<frame>] (repeatable)
+  --codec=h264|hevc|x264
+  --crf=<0..51>
+  --dpr=1|2
+  --dump-layers=<dir>
+  --duration=<frames>
+  --encode-preset=draft|final
+  --every-nth-frame=<n>
+  --flag=<name> (repeatable)
+  --fps=<n>
+  --frames=<from>[-[<to>]]
+  --gl-trace=<file>
+  --height=<px>
+  --json
+  --log=error|info|verbose
+  --min-memory=<MiB>
+  --out-dir=<dir>
+  --pixel-format=yuv420p|yuv420p10le
+  --profile=<out.jsonl>
+  --props=<json|path>
+  --public-dir=<dir>
+  --public-override=<rel>=<abs> (repeatable)
+  --quality=<0..1>
+  --raw-rgba
+  --ready-timeout=<s>
+  --record=<dir>
+  --scale=<factor>
+  --trace=<out.json>
+  --transparent
+  --width=<px>
+
+oxtrope replay <record-dir> [flags]
+  --out=<file>
+
+oxtrope run <entry> <id> --gpu=none [flags]
+  --dpr=1|2
+  --duration=<frames>
+  --every-nth-frame=<n>
+  --flag=<name> (repeatable)
+  --fps=<n>
+  --frames=<from>[-[<to>]]
+  --gpu=none (required)
+  --height=<px>
+  --log=error|info|verbose
+  --min-memory=<MiB>
+  --out-dir=<dir>
+  --props=<json|path>
+  --public-dir=<dir>
+  --public-override=<rel>=<abs> (repeatable)
+  --ready-timeout=<s>
+  --width=<px>
+
+oxtrope still <entry> <id> <out.png> [flags]
+  --dpr=1|2
+  --dump-layers=<dir>
+  --duration=<frames>
+  --every-nth-frame=<n>
+  --flag=<name> (repeatable)
+  --fps=<n>
+  --frame=<a,b,c>
+  --frames=<from>[-[<to>]]
+  --gl-trace=<file>
+  --height=<px>
+  --log=error|info|verbose
+  --min-memory=<MiB>
+  --out-dir=<dir>
+  --profile=<out.jsonl>
+  --props=<json|path>
+  --public-dir=<dir>
+  --public-override=<rel>=<abs> (repeatable)
+  --ready-timeout=<s>
+  --record=<dir>
+  --scale=<factor>
+  --trace=<out.json>
+  --transparent
+  --width=<px>
+
+==== Exit codes ====
+
+0
+1 OX_SCENE
+2 OX_USAGE
+3 OX_GPU
+4 OX_ENCODER, OX_IO
+5 OX_MEMORY
+6 OX_INTERNAL
+130, 143 OX_SIGINT, OX_SIGTERM
