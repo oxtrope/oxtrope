@@ -17,7 +17,7 @@
   <a href="https://x.com/oxtrope">X</a>
 </p>
 
-<p align="center"><a href="https://oxtrope.dev/intro/film.mp4"><picture><source type="image/avif" srcset="https://oxtrope.dev/intro/clip.avif"><img src="https://oxtrope.dev/intro/clip.webp" width="720" alt="Short cuts from the film about Oxtrope: a prompt that asks for it, a flight through a world of blocks, a toy fair, breaking glass, a chase on horses, a rocket and the logo"></picture></a></p>
+<p align="center"><a href="https://oxtrope.dev"><picture><source type="image/avif" srcset="https://oxtrope.dev/intro/clip.avif"><img src="https://oxtrope.dev/intro/clip.webp" width="720" alt="Short cuts from the film about Oxtrope: a prompt that asks for it, a flight through a world of blocks, a toy fair, breaking glass, a chase on horses, a rocket and the logo"></picture></a></p>
 
 Oxtrope turns React components into video. You write the scene in TypeScript, and the render pipeline behind it is written in Rust: it draws the 2D, carries three.js to the GPU, puts each frame together and encodes the MP4 with its sound. No browser runs in between, and that is what makes it fast.
 
@@ -35,7 +35,7 @@ Oxtrope needs a Mac with Apple Silicon, macOS 14 or newer, and Node 26.
 npm install --save-exact @oxtrope/react
 ```
 
-> The API still changes between 0.1.x versions; `--save-exact` keeps npm from taking a newer one by itself.
+> Small API changes may come between 0.1.x versions; `--save-exact` keeps npm from taking a newer one by itself.
 
 React and three.js come along with it, in versions that fit.
 
@@ -43,7 +43,7 @@ Then make your first video: [Getting started](https://oxtrope.dev/docs/start/).
 
 ## The same film in three tools
 
-<p align="center"><a href="https://oxtrope.dev/compare/"><img src=".github/city.webp" width="640" alt="A small city in 3D: the evening comes, its windows light up, a clock stands behind it and a chart counts the windows"></a></p>
+<p align="center"><a href="https://oxtrope.dev/compare/"><picture><source type="image/avif" srcset="https://oxtrope.dev/compare/clip.avif"><img src="https://oxtrope.dev/compare/clip.webp" width="640" alt="A small city in 3D: the evening comes, its windows light up, a clock stands behind it and a chart counts the windows"></picture></a></p>
 
 <table align="center">
   <tr><th></th><th>Render time</th><th>Peak memory</th></tr>
